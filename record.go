@@ -1,7 +1,9 @@
 package minikv
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
@@ -59,6 +61,23 @@ func decodeRecordHeader(b []byte) recordHeader {
 		keyLen:   binary.LittleEndian.Uint32(b[5:]),
 		valueLen: binary.LittleEndian.Uint32(b[9:]),
 	}
+}
+
+// valueOfRecord returns the value in record, which must be the whole record
+// of a put of key. It is an error if the bytes fail their checksum or are a
+// good record of something else. The value is a part of record, not a copy.
+func valueOfRecord(record, key []byte) ([]byte, error) {
+	h := decodeRecordHeader(record)
+	if sum := crc32.Checksum(record[4:], crcTable); sum != h.checksum {
+		return nil, fmt.Errorf("its checksum is %08x, but its bytes give %08x", h.checksum, sum)
+	}
+	valueStart := recordHeaderSize + len(key)
+	value := record[valueStart:]
+	if h.flags != 0 || uint64(h.keyLen) != uint64(len(key)) || uint64(h.valueLen) != uint64(len(value)) ||
+		!bytes.Equal(record[recordHeaderSize:valueStart], key) {
+		return nil, errors.New("it is not the record that the store wrote there for this key")
+	}
+	return value, nil
 }
 
 // encodeRecord returns the bytes of the record that stores value under key.

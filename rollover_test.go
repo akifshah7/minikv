@@ -40,20 +40,39 @@ func dirNames(t *testing.T, dir string) []string {
 }
 
 // wantFiles checks that dir holds exactly the data files 000001.data,
-// 000002.data and so on, one for each element of want, and that each file
-// holds exactly the records of its element.
+// 000002.data and so on, one for each element of want, that each file holds
+// exactly the records of its element, and that every data file but the
+// newest has its hint file.
 func wantFiles(t *testing.T, dir string, want ...[]record) {
 	t.Helper()
-	names := make([]string, len(want))
+	var names []string
 	for i := range want {
-		names[i] = fileName(i + 1)
+		names = append(names, fileName(i+1))
+		if i < len(want)-1 {
+			names = append(names, hintName(i+1))
+		}
 	}
 	if got := dirNames(t, dir); !slices.Equal(got, names) {
 		t.Fatalf("the store directory holds %q, want %q", got, names)
 	}
 	for i, records := range want {
-		wantRecords(t, filepath.Join(dir, names[i]), records)
+		wantRecords(t, filepath.Join(dir, fileName(i+1)), records)
+		if i < len(want)-1 {
+			wantHint(t, dir, i+1)
+		}
 	}
+}
+
+// dataFileNames returns the names of the data files in dir, sorted.
+func dataFileNames(t *testing.T, dir string) []string {
+	t.Helper()
+	var names []string
+	for _, name := range dirNames(t, dir) {
+		if strings.HasSuffix(name, ".data") {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // readDir returns the content of every file in dir, by name.
@@ -82,17 +101,29 @@ func wantDirUnchanged(t *testing.T, dir string, before map[string][]byte) {
 }
 
 // allRecords returns the records of every data file in dir, in the order
-// the store reads them, and the number of files.
+// the store reads them, and the number of files. Besides the data files,
+// which must be numbered from 1 without gaps, dir must hold the hint file
+// of each one but the newest, and nothing else.
 func allRecords(t *testing.T, dir string) (records []record, files int) {
 	t.Helper()
-	names := dirNames(t, dir)
-	for i, name := range names {
-		if name != fileName(i+1) {
-			t.Fatalf("the store directory holds %q, want data files numbered from 1 without gaps", names)
+	data := dataFileNames(t, dir)
+	var names []string
+	for i := range data {
+		names = append(names, fileName(i+1))
+		if i < len(data)-1 {
+			names = append(names, hintName(i+1))
 		}
-		records = append(records, readRecords(t, filepath.Join(dir, name))...)
 	}
-	return records, len(names)
+	if got := dirNames(t, dir); !slices.Equal(got, names) {
+		t.Fatalf("the store directory holds %q, want %q", got, names)
+	}
+	for i := range data {
+		records = append(records, readRecords(t, filepath.Join(dir, fileName(i+1)))...)
+		if i < len(data)-1 {
+			wantHint(t, dir, i+1)
+		}
+	}
+	return records, len(data)
 }
 
 // Every record in these tests is a put of a 2-byte key and a 2-byte value:
@@ -108,7 +139,7 @@ func TestRolloverStartsTheNextFile(t *testing.T) {
 		puts = append(puts, putRecord(key, value))
 	}
 	wantFiles(t, dir, puts[0:3], puts[3:6], puts[6:7])
-	for _, name := range dirNames(t, dir) {
+	for _, name := range dataFileNames(t, dir) {
 		if size := len(mustReadFile(t, filepath.Join(dir, name))); size > 64 {
 			t.Errorf("%s is %d bytes, over the limit of 64", name, size)
 		}
@@ -345,12 +376,18 @@ func TestOpenAcceptsGapsInTheNumbers(t *testing.T) {
 	mustPut(t, db, "e", "2") // does not
 	mustClose(t, db)
 
-	want := []string{fileName(2), fileName(5), fileName(12), fileName(13)}
+	// The files written by hand had no hint files. Open wrote them for
+	// the two it had to scan, and the store for the one it filled and
+	// closed.
+	want := []string{fileName(2), hintName(2), fileName(5), hintName(5), fileName(12), hintName(12), fileName(13)}
 	if got := dirNames(t, dir); !slices.Equal(got, want) {
 		t.Fatalf("the store directory holds %q, want %q", got, want)
 	}
 	wantRecords(t, filepath.Join(dir, fileName(12)), []record{putRecord("c", "from 12"), putRecord("d", "1")})
 	wantRecords(t, filepath.Join(dir, fileName(13)), []record{putRecord("e", "2")})
+	for _, number := range []int{2, 5, 12} {
+		wantHint(t, dir, number)
+	}
 }
 
 func TestOpenIgnoresFilesThatAreNotDataFiles(t *testing.T) {
@@ -361,7 +398,7 @@ func TestOpenIgnoresFilesThatAreNotDataFiles(t *testing.T) {
 	mustClose(t, db)
 
 	strays := []string{
-		"notes.txt", "000001.hint", "000002.data.bak", "000003.data.tmp", ".data",
+		"notes.txt", "000007.hint", "000001.hint.bak", "000002.data.bak", "000003.data.tmp", ".data",
 		"3.data", "0000003.data", "000000.data", "-00001.data", "+00003.data", "00003a.data", "000003.DATA",
 	}
 	for _, name := range strays {
@@ -412,53 +449,105 @@ func threeFiles(t *testing.T) (dir string, records []record) {
 }
 
 // Only the newest file can end in a torn write. An older file that is cut
-// short or damaged, even in its last record, makes Open fail.
+// short or damaged, even in its last record, makes Open fail when Open has
+// to scan it, which it does when the file has no hint file.
+//
+// With its hint file Open does not read the records of an older file. It
+// still fails for a file that is shorter than its hint file says, or that
+// has another file header. A record that only fails its checksum is found
+// when Get reads it, and not at all if the store no longer needs it.
 func TestOpenFailsOnDamageInAnOlderFile(t *testing.T) {
+	const cut = "its end is missing"
 	tests := []struct {
 		name   string
 		file   int
 		damage func(content []byte) []byte
-		want   string // must appear in the error
+		want   string // must appear in the error when the file is scanned
+
+		// With the hint file: what must appear in the error, or if Open
+		// succeeds, the keys whose values cannot be read.
+		wantWithHint string
+		unreadable   []string
 	}{
-		{"last byte missing", 1, func(c []byte) []byte { return c[:len(c)-1] }, "offset 39"},
-		{"last record cut in its header", 2, func(c []byte) []byte { return c[:5+17+15+4] }, "offset 37"},
-		{"last record fails its checksum", 1, func(c []byte) []byte { c[len(c)-1] ^= 1; return c }, "offset 39"},
-		{"first record fails its checksum", 2, func(c []byte) []byte { c[5+13] ^= 1; return c }, "offset 5:"},
-		{"only a header", 1, func(c []byte) []byte { return c[:5] }, ""},
-		{"empty", 2, func(c []byte) []byte { return nil }, "file header"},
-		{"header cut short", 1, func(c []byte) []byte { return c[:3] }, "file header"},
-		{"wrong magic", 2, func(c []byte) []byte { c[0] = 'X'; return c }, "magic"},
-		{"unknown version", 1, func(c []byte) []byte { c[4] = 2; return c }, "version 2"},
+		{"last byte missing", 1, func(c []byte) []byte { return c[:len(c)-1] }, "offset 39", cut, nil},
+		{"last record cut in its header", 2, func(c []byte) []byte { return c[:5+17+15+4] }, "offset 37", cut, nil},
+		// The last record of the first file is the put of k3, which the
+		// third file deletes.
+		{"last record fails its checksum", 1, func(c []byte) []byte { c[len(c)-1] ^= 1; return c }, "offset 39", "", nil},
+		// The first record of the second file is the newest put of k1.
+		{"first record fails its checksum", 2, func(c []byte) []byte { c[5+13] ^= 1; return c }, "offset 5:", "", []string{"k1"}},
+		{"only a header", 1, func(c []byte) []byte { return c[:5] }, "", cut, nil},
+		{"empty", 2, func(c []byte) []byte { return nil }, "file header", cut, nil},
+		{"header cut short", 1, func(c []byte) []byte { return c[:3] }, "file header", cut, nil},
+		{"wrong magic", 2, func(c []byte) []byte { c[0] = 'X'; return c }, "magic", "magic", nil},
+		{"unknown version", 1, func(c []byte) []byte { c[4] = 2; return c }, "version 2", "version 2", nil},
 	}
 	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			dir, records := threeFiles(t)
-			path := filepath.Join(dir, fileName(test.file))
+		damaged := func(t *testing.T) (dir, path string, records []record) {
+			t.Helper()
+			dir, records = threeFiles(t)
+			path = filepath.Join(dir, fileName(test.file))
 			if err := os.WriteFile(path, test.damage(mustReadFile(t, path)), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			return dir, path, records
+		}
+		wantError := func(t *testing.T, dir string, mentions ...string) {
+			t.Helper()
 			before := readDir(t, dir)
-
 			db, err := minikv.Open(dir, nil)
-			if test.name == "only a header" {
-				// Not damage: the file is whole, it just has no records.
-				if err != nil {
-					t.Fatalf("Open: %v", err)
-				}
-				wantState(t, db, replayRecords(records[3:]))
-				mustClose(t, db)
-				wantDirUnchanged(t, dir, before)
-				return
-			}
 			if err == nil {
 				db.Close()
 				t.Fatal("Open succeeded")
 			}
-			for _, want := range []string{path, test.want} {
+			for _, want := range mentions {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q does not mention %q", err, want)
 				}
 			}
+			wantDirUnchanged(t, dir, before)
+		}
+
+		t.Run(test.name+"/scanned", func(t *testing.T) {
+			dir, path, records := damaged(t)
+			if err := os.Remove(filepath.Join(dir, hintName(test.file))); err != nil {
+				t.Fatal(err)
+			}
+			if test.name != "only a header" {
+				wantError(t, dir, path, test.want)
+				return
+			}
+			// Not damage: the file is whole, it just has no records.
+			// Open writes it a hint file that says so.
+			wantOpens(t, dir, replayRecords(records[3:]))
+			if entries, size := readHint(t, filepath.Join(dir, hintName(test.file))); len(entries) != 0 || size != 5 {
+				t.Fatalf("the hint file has %d entries for a data file of %d bytes, want none and 5", len(entries), size)
+			}
+		})
+
+		t.Run(test.name+"/with its hint file", func(t *testing.T) {
+			dir, path, records := damaged(t)
+			if test.wantWithHint != "" {
+				wantError(t, dir, path, test.wantWithHint)
+				return
+			}
+			before := readDir(t, dir)
+			db := mustOpen(t, dir)
+			want := replayRecords(records)
+			var keys []string
+			for key := range want {
+				keys = append(keys, key)
+			}
+			slices.Sort(keys)
+			wantKeys(t, db, keys...)
+			for _, key := range keys {
+				if slices.Contains(test.unreadable, key) {
+					wantGetError(t, db, key, fileName(test.file), "corrupt record")
+				} else {
+					wantValue(t, db, key, want[key])
+				}
+			}
+			mustClose(t, db)
 			wantDirUnchanged(t, dir, before)
 		})
 	}
@@ -540,7 +629,7 @@ func TestAgainstMapAcrossFiles(t *testing.T) {
 			t.Fatalf("record %d is %v, want %v", i, got[i], writes[i])
 		}
 	}
-	for _, name := range dirNames(t, dir) {
+	for _, name := range dataFileNames(t, dir) {
 		if size := len(mustReadFile(t, filepath.Join(dir, name))); size > limit {
 			t.Fatalf("%s is %d bytes, over the limit of %d", name, size, limit)
 		}

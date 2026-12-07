@@ -1,6 +1,6 @@
 # minikv features
 
-Everything planned, in the order it gets built. As of 2026-12-07 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. It still holds every key and value in memory and answers reads from there; there is no index of file locations yet. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
+Everything planned, in the order it gets built. As of 2026-12-07 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
 
 Stages 1 to 3 are v1. Stages 4 to 6 come after it.
 
@@ -30,8 +30,8 @@ Still to settle before the store goes on disk:
 - [x] Default maximum file size: 64 MiB
 - [ ] Whether an empty key is allowed (the in-memory store accepts one)
 - [x] How `Open` takes its options: `Open(dir, *Options)`, where `nil` and zero fields mean the defaults
-- [ ] The rest of the library API: the other error values, and what a store does after `Close`
-- [ ] Whether the in-memory `New()` stays once `Open` exists
+- [ ] The rest of the library API: the other error values, and what a store does after `Close` (as built: `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed` and `Keys` still lists the keys; a record that `Get` finds damaged is a plain error message, not an error value)
+- [ ] Whether the in-memory `New()` stays once `Open` exists (it does for now, with its own map of values, so `Put`, `Get`, `Delete` and `Keys` each have two paths)
 
 ## Stage 1: core store (v1)
 
@@ -53,20 +53,23 @@ Still to build, on disk:
 - [x] Record encoding and decoding with a checksum and a tombstone flag
 - [x] `Put` appends a record and hands it to the OS before returning
 - [ ] A `Put` or `Delete` whose write fails part-way removes the partial record or stops the store, so later records never follow a damaged one (today it only returns the error)
-- [ ] `Get` reads the value with one `ReadAt`
+- [x] `Get` reads the value with one `ReadAt`, and checks the record against its checksum
 - [x] `Delete` appends a tombstone, also for a key that is not in the store
 - [ ] Design: whether `Delete` skips the tombstone for a key that is not in the store, now that `Open` reads the file back (kept for the time being)
-- [ ] In-memory index of key → (file, offset, size), behind a small internal type
-- [ ] `Keys` reads the keys from the index
-- [x] `Open` scans the data file and rebuilds what the store holds (into the in-memory map of keys and values for now; into the index of locations once that exists)
+- [x] In-memory index of key → (file, offset, size), behind a small internal type
+- [x] `Keys` reads the keys from the index
+- [x] `Open` scans the data file and rebuilds the index
+- [x] Older files are opened for reading when `Get` first needs them, and at most 128 stay open
 - [x] A torn record at the tail is truncated on open, and so is a torn file header
-- [x] A bad checksum anywhere else makes `Open` fail, naming the file and offset
+- [x] A bad checksum anywhere else makes `Open` fail, naming the file and offset (in a data file that `Open` scans; it does not read an older file that has a good hint file, see Stage 5)
 - [x] `Open` refuses a record with an unknown flag, or a tombstone with a value
 - [ ] Design: a checksum over the record header, so a damaged length in the middle of the file is not taken for a torn tail and cut off
 - [ ] Design: whether a tail of zeros is cut off instead of failing `Open`
 - [ ] Directory lock: a second `Open` on the same directory is refused
 - [ ] `Close` syncs and releases the lock (it syncs and closes the data file; there is no lock yet)
-- [ ] Safe for concurrent readers with one writer
+- [ ] Safe for concurrent readers with one writer (`Get` now opens and closes handles of older files, which needs a lock of its own)
+- [ ] Design: a way to check every record of the store on request. `Open` no longer reads older data files that have a hint file, so a record damaged in place is only found when `Get` reads it, and one that was overwritten or deleted later not at all
+- [ ] Design: whether values that are read often should be kept in memory. `Get` from the file takes 1.6 to 4.5 µs with the file in the operating system's cache, two to two and a half times what the copy from memory took
 - [ ] File access behind a small internal interface, for fault injection in tests
 
 Tests:
@@ -77,7 +80,9 @@ Tests:
 - [x] The model test also closes and reopens the store at random
 - [x] Torn-write test: truncate at every byte length and reopen
 - [x] Corruption test: a flipped byte in a record that is not the last makes `Open` fail and leaves the file alone
-- [ ] Kill test: SIGKILL a writing child process, then check every acknowledged key
+- [x] `Get` tests: a record changed in the file while the store is open is what `Get` returns; a flipped byte anywhere in a record, another key's record in its place, a truncated file and a removed file each make `Get` fail for that key only
+- [x] Reads from more older files than may stay open find every value and keep to the limit
+- [ ] Kill test: SIGKILL a writing child process, then check every acknowledged key (it should also kill during a rollover and during an `Open` that writes hint files, which no test does)
 - [x] Format tests: hand-written expected bytes for a record and the file header
 - [x] Fuzzed decoder that never panics (`FuzzOpen` opens files with arbitrary content; run it with `-fuzzminimizetime 1s`, or it spends its time minimizing)
 - [ ] Injected write error leaves the store consistent
@@ -112,10 +117,10 @@ Tests:
 - [x] Rollover: when the active file is full, sync it and start the next numbered file
 - [x] A file never passes the limit; a record larger than the limit gets a file of its own
 - [x] Older files are never written again, and `Open` opens them for reading only
-- [x] `Open` scans all data files in number order, and ignores files that are not data files
-- [x] Only the newest file is repaired on open; a torn or damaged older file makes `Open` fail
-- [ ] Sync the directory after a data file is created, so the new file survives a power loss
-- [ ] Design: notice an older file that was cut exactly on a record boundary. Today it looks complete, `Open` succeeds and the records after the cut are silently missing. A record count, length or checksum for each closed file would catch it, for instance in the hint file (Stage 5)
+- [x] `Open` goes through all data files in number order, and ignores files that are neither data files nor their hint files
+- [x] Only the newest file is repaired on open; a torn or damaged older file makes `Open` fail (when `Open` scans it; with a hint file `Open` fails for a file that is shorter than the hint says, and a record that is damaged in place is found by `Get`)
+- [ ] Sync the directory after a data file is created, so the new file survives a power loss (and after a hint file is renamed into place)
+- [x] Design: notice an older file that was cut exactly on a record boundary. The hint file records the size of its data file, and `Open` fails when the data file is shorter (Stage 5). An older file without a hint file still looks complete: `Open` succeeds and the records after the cut are silently missing
 - [ ] Sync mode option: interval (default, 1 second), always, never
 - [ ] Design: how a failed background sync is reported to the caller
 - [ ] Background sync in interval mode, stopped cleanly by `Close`
@@ -126,13 +131,16 @@ Tests:
 
 - [x] Rollover with a maximum file size of a few hundred bytes (and of 1 byte, which puts every record in its own file)
 - [x] Model and torn-write tests run across several files
-- [ ] An older file cut at every byte length: `Open` must fail for every cut inside a record or the file header (the test cuts at four points; every length was run once by hand on 2026-12-07 and behaved so)
+- [ ] An older file cut at every byte length: `Open` must fail for every cut inside a record or the file header (with its hint file the test cuts at every length, and `Open` fails for each, record boundaries included; without a hint file the test cuts at four points, and every length was run once by hand on 2026-12-07 and behaved so)
 - [ ] Torn-write test with a record larger than the 64 KB read buffer (the cut log has only small records)
-- [ ] `FuzzOpen` on a directory of several files (it fuzzes a single file)
+- [ ] `FuzzOpen` on a directory of several files (it fuzzes a single file; `FuzzOpenHint` fuzzes a hint file in a store of three)
 - [ ] The sync before rollover is checked by a test (needs the file interface for counting sync calls)
 - [ ] Sync calls counted for each sync mode
-- [ ] Benchmarks for put, get and startup time
-- [ ] Benchmarks cap the data they write, since an unsynced write benchmark fills over 100 MB in a second
+- [ ] Benchmarks for put, get and startup time (startup is in: `BenchmarkOpen` reads the files from the operating system's cache, `BenchmarkOpenCold` from the disk; `BenchmarkGet` reads random keys with the files in the cache; put is not)
+- [ ] Benchmarks cap the data they write, since an unsynced write benchmark fills over 100 MB in a second (the startup benchmarks hold about 24 MiB of records at a time, about 30 MB with the hint files)
+- [ ] `Get` measured with the data files out of the operating system's cache (only measured from the cache)
+- [ ] Startup and rollover measured with data files of the default 64 MiB (the benchmark store has 4 MiB files, because `scratch/` may hold 40 MB)
+- [ ] A repeatable way to take benchmark numbers on this machine, which is shared: runs made while it is busy take two to four times as long. So far by hand, keeping only runs that start with 80% to 90% of the CPU idle
 
 ## Stage 4: compaction (after v1)
 
@@ -143,6 +151,7 @@ Reclaims the space used by overwritten and deleted records.
 - [ ] `Compact()` rewrites all immutable files into live records only
 - [ ] Tombstones and overwritten records are dropped
 - [ ] Old files are removed only after the compacted file is synced
+- [ ] The read handles of removed files are closed, and their hint files removed with them
 - [ ] Reads and writes keep working during compaction
 - [ ] `Open` recovers from a compaction that was interrupted
 - [ ] Shell command `compact`
@@ -158,19 +167,40 @@ Tests:
 
 Faster startup. No change to the data file format.
 
-- [ ] First try the cheaper step: verify checksums only in the newest file, read just record headers in older files
-- [ ] Design: hint file layout, including a tombstone flag, and whether it records the length or record count of its data file (see the record-boundary item in Stage 3)
-- [ ] Hint written when a file is closed at rollover
+- [ ] First try the cheaper step: verify checksums only in the newest file, read just record headers in older files (not tried: the hint files came first, and it would now only help a data file that has no hint file)
+- [x] Design: hint file layout: an entry for every record with a tombstone flag, and a trailer with the size and the record count of the data file and a checksum of the whole hint (see the record-boundary item in Stage 3)
+- [x] Hint written when a file is closed at rollover, by scanning the closed file, after the next data file is created
 - [ ] Hint written for the file that compaction produces
-- [ ] Hint written to a temporary name, checksummed, then renamed into place
-- [ ] `Open` loads the index from hints where they exist
-- [ ] A missing or corrupt hint falls back to scanning the data file
+- [x] Hint written to a temporary name, checksummed, synced, then renamed into place
+- [x] A hint that cannot be written does not fail the `Put` or `Delete` that closed the file, and leaves no partial file
+- [ ] Design: how a hint that could not be written is reported
+- [ ] Design: write the hint in the background, if the pause at rollover matters (10 to 38 ms for a 24 MiB data file, so perhaps 30 to 100 ms for one of 64 MiB), or collect its entries while the data file fills instead of reading the file again
+- [x] `Open` loads the index from hints where they exist, for every data file but the newest
+- [x] `Open` checks the size of the data file against the size in its hint: a shorter data file makes `Open` fail, a longer one is scanned
+- [x] A missing or corrupt hint falls back to scanning the data file
+- [x] `Open` writes a hint for an older data file that it had to scan, during the scan, and puts it in place once the store is open
+- [x] An `Open` that fails leaves no new hint file and no part of one
+- [ ] `Open` removes a `.hint.tmp` file left by a crash (it replaces the one of a data file that it writes a hint for; others stay)
+- [ ] Design: build the index faster. With hint files and small values nearly all of `Open` is filling the map, and almost half of `Open` is the map growing; the entry counts in the hint files could size it at the start, but they include overwritten and deleted records
+- [ ] Design: whether a hint file should say more about its data file than its size. A hint file that is whole but belongs to another data file of the same size is trusted: it can hide keys or list keys that are not there, though `Get` then fails rather than return another key's value
+- [ ] Design: read a large hint file in pieces. It is read whole into memory, which for a 64 MiB data file of small records is tens of megabytes for a moment
+- [ ] Design: whether `Open` needs to sync the hint files it writes, since a hint that did not reach the disk is caught by its checksum and written again
 
 Tests:
 
-- [ ] Opening with hints gives the same index as opening without them
-- [ ] Truncated and corrupted hints fall back to scanning
-- [ ] Startup benchmark with and without hints
+- [x] Hint file layout against bytes written by hand
+- [x] Every rollover test also checks the hint files: one for every data file but the newest, with an entry for every record at the right offset, read with the tests' own parser
+- [x] Hints for records from earlier sessions, for empty, binary and 180 KB keys, and for a record larger than the file limit
+- [x] A hint file that is in the way is replaced; one that cannot be written is skipped and the store carries on
+- [x] No hint is written for a data file that is torn, damaged or not a data file, and the hint that was there is left alone
+- [x] Opening with hints gives the same index as opening without them: with all, some and none of the hint files, and in the model test, which reopens a store of more than 100 files about 200 times
+- [x] Truncated and corrupted hints fall back to scanning: a hint cut at every length, with a damaged byte at every position, and 24 hints with a right checksum and something else wrong
+- [x] An older data file cut at every length makes `Open` fail when it has its hint file
+- [x] A hint file for the newest data file is not used
+- [x] After an `Open` that had to scan, every older data file has its right hint file and nothing else has changed; the next `Open` uses it
+- [x] No hint files after a failed `Open`; a hint that cannot be written does not fail `Open`; a leftover temporary file is replaced
+- [x] `FuzzOpenHint`: arbitrary bytes as a hint file never make `Open` panic, change a file other than to replace that hint file by the right one, or make `Get` return a value that was not put under the key
+- [x] Startup benchmark with and without hints (`BenchmarkOpen` and `BenchmarkOpenCold` run both; the numbers are in `CHANGELOG.md` under 2026-12-07)
 
 ## Stage 6: range scans (after v1)
 

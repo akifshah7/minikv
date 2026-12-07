@@ -59,7 +59,8 @@ func listDataFiles(dir string) ([]int, error) {
 	return numbers, nil
 }
 
-// dataFile is the newest data file of a store, open for appending.
+// dataFile is the newest data file of a store, open for appending and for
+// reading the records in it.
 type dataFile struct {
 	f      *os.File
 	number int
@@ -84,13 +85,13 @@ func createDataFile(dir string, number int) (*dataFile, error) {
 }
 
 // openNewestDataFile opens the data file with the given number in dir,
-// which must be the newest one, applies its records to values and leaves it
+// which must be the newest one, applies its records to ix and leaves it
 // ready for appending.
 //
 // Only the newest file can have been cut short by a crash, so only here is
 // that repaired: a header that is incomplete is completed, and a last
 // record that is incomplete or fails its checksum is cut off.
-func openNewestDataFile(dir string, number int, values map[string][]byte) (*dataFile, error) {
+func openNewestDataFile(dir string, number int, ix *index) (*dataFile, error) {
 	path := filepath.Join(dir, dataFileName(number))
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
 	if err != nil {
@@ -100,7 +101,7 @@ func openNewestDataFile(dir string, number int, values map[string][]byte) (*data
 		if err := completeHeader(f); err != nil {
 			return 0, err
 		}
-		end, size, err := replay(f, values)
+		end, size, err := replay(f, number, ix, nil)
 		if err != nil || end == size {
 			return size, err
 		}
@@ -114,9 +115,12 @@ func openNewestDataFile(dir string, number int, values map[string][]byte) (*data
 }
 
 // replayOldDataFile applies the records of the data file with the given
-// number in dir, which is not the newest one, to values. The file is opened
-// for reading only and must be intact from its header to its last record.
-func replayOldDataFile(dir string, number int, values map[string][]byte) error {
+// number in dir, which is not the newest one, to ix. The file is opened for
+// reading only and must be intact from its header to its last record.
+//
+// If hints is not nil, the hint file of the data file is written through
+// it on the way, and finished if the data file is intact.
+func replayOldDataFile(dir string, number int, ix *index, hints *hintWriter) error {
 	path := filepath.Join(dir, dataFileName(number))
 	f, err := os.Open(path)
 	if err != nil {
@@ -127,9 +131,12 @@ func replayOldDataFile(dir string, number int, values map[string][]byte) error {
 	err = checkHeader(f)
 	if err == nil {
 		var end, size int64
-		end, size, err = replay(f, values)
+		end, size, err = replay(f, number, ix, hints)
 		if err == nil && end != size {
 			err = fmt.Errorf("incomplete or corrupt record at offset %d, at the end of a data file that is not the newest", end)
+		}
+		if err == nil && hints != nil {
+			hints.finish(size)
 		}
 	}
 	if err != nil {
@@ -185,14 +192,16 @@ func completeHeader(f *os.File) error {
 }
 
 // append writes record at the end of the file with a single write and no
-// buffering, so the operating system has all of it when append returns.
-func (d *dataFile) append(record []byte) error {
+// buffering, so the operating system has all of it when append returns. It
+// returns the offset in the file at which the record starts.
+func (d *dataFile) append(record []byte) (offset int64, err error) {
+	offset = d.size
 	n, err := d.f.Write(record)
 	d.size += int64(n)
 	if err != nil {
-		return fmt.Errorf("minikv: %w", err)
+		return 0, fmt.Errorf("minikv: %w", err)
 	}
-	return nil
+	return offset, nil
 }
 
 // sync flushes the file to disk.

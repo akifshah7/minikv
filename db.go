@@ -3,9 +3,11 @@
 // A store from Open keeps its data in numbered data files in a directory:
 // it appends a record to the newest file for every Put and Delete, starts
 // the next file when that one is full, and reads all the files back when it
-// is opened again. All keys and values are also held in memory, and Get and
-// Keys are answered from there. A store from New keeps everything in memory
-// only.
+// is opened again. In memory it holds every key with the place of its
+// record in the files, but no values: Get reads the value from the file.
+// A data file that is full gets a hint file next to it, which lists its
+// keys and where their records are, and Open reads that instead of the
+// data file. A store from New keeps everything in memory only.
 package minikv
 
 import (
@@ -13,8 +15,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 )
+
+// maxOpenReaders is how many of the older data files a store keeps open for
+// reading at a time.
+const maxOpenReaders = 128
 
 // ErrNotFound is returned by Get when nothing is stored under the key.
 var ErrNotFound = errors.New("minikv: key not found")
@@ -23,6 +30,8 @@ var ErrNotFound = errors.New("minikv: key not found")
 //
 // A DB is not yet safe for use from more than one goroutine at a time.
 type DB struct {
+	// values holds the keys and values of a store from New. It is nil in
+	// a store from Open.
 	values map[string][]byte
 
 	// The rest is for a store from Open. In a store from New, active is
@@ -30,9 +39,16 @@ type DB struct {
 
 	dir         string
 	maxFileSize int64
+	// index says for every key where its record is in the data files.
+	index *index
 	// active is the newest data file, the one that takes a record for
 	// every Put and Delete. The older files are never written again.
 	active *dataFile
+	// readers are older data files, by number, that are open for reading
+	// because Get read a record from them. There are at most
+	// maxOpenReaders of them.
+	readers map[int]*os.File
+	closed  bool
 }
 
 // New returns an empty store that lives in memory only.
@@ -45,17 +61,26 @@ func New() *DB {
 // setting.
 //
 // The store is a sequence of numbered data files, 000001.data, 000002.data
-// and so on. Open reads them all in number order, so the store holds what
-// the puts and deletes of earlier sessions left in it, and new records go
-// to the end of the newest file. When that file is full, the next one is
-// started; see Options.MaxFileSize. Files in dir that are not data files
-// are ignored.
+// and so on. Open goes through them in number order to find where the
+// record of every key is, so the store holds what the puts and deletes of
+// earlier sessions left in it, and new records go to the end of the newest
+// file. When that file is full, the next one is started; see
+// Options.MaxFileSize.
+//
+// A data file that is full has a hint file next to it, 000001.hint for
+// 000001.data, which lists its records without their values. Open reads
+// the hint file instead of the data file. It reads the data file itself if
+// it is the newest, if it has no hint file, or if its hint file is damaged
+// or does not match it, and in the last two cases it writes the hint file
+// again once the store is open. Other files in dir are ignored.
 //
 // A record at the very end of the newest file that is incomplete or fails
 // its checksum is taken for a write that a crash cut short, and Open
-// removes it from the file. Damage anywhere else makes Open fail with an
-// error that names the file and the offset, and leaves the files as they
-// are.
+// removes it from the file. Damage anywhere else in a data file that Open
+// reads makes Open fail with an error that names the file and the offset,
+// and so does a data file that is shorter than its hint file says it was.
+// Open leaves the files as they are then. A record that is damaged in a
+// data file that Open did not read makes Get fail for its key.
 //
 // Call Close when done with the store.
 func Open(dir string, options *Options) (*DB, error) {
@@ -71,7 +96,7 @@ func Open(dir string, options *Options) (*DB, error) {
 		return nil, err
 	}
 
-	db := &DB{values: make(map[string][]byte), dir: dir, maxFileSize: maxFileSize}
+	db := &DB{dir: dir, maxFileSize: maxFileSize, index: newIndex(), readers: make(map[int]*os.File)}
 	if len(numbers) == 0 {
 		db.active, err = createDataFile(dir, 1)
 		if err != nil {
@@ -79,44 +104,137 @@ func Open(dir string, options *Options) (*DB, error) {
 		}
 		return db, nil
 	}
-	newest := numbers[len(numbers)-1]
-	for _, number := range numbers[:len(numbers)-1] {
-		if err := replayOldDataFile(dir, number, db.values); err != nil {
-			return nil, err
-		}
+	fresh, err := db.loadOlderDataFiles(numbers[:len(numbers)-1])
+	if err == nil {
+		db.active, err = openNewestDataFile(dir, numbers[len(numbers)-1], db.index)
 	}
-	db.active, err = openNewestDataFile(dir, newest, db.values)
 	if err != nil {
+		for _, hints := range fresh {
+			hints.discard()
+		}
 		return nil, err
+	}
+	for _, hints := range fresh {
+		// A store works the same without a hint file, so one that
+		// cannot be put in place does not fail Open. Its data file is
+		// scanned again next time.
+		if hints.commit() != nil {
+			hints.discard()
+		}
 	}
 	return db, nil
 }
 
-// Close syncs the newest data file to disk and closes it. The store must
-// not be used afterwards. Closing a store from New does nothing.
+// loadOlderDataFiles fills the index from the data files with the given
+// numbers, which are all but the newest, in order: from the hint file of
+// each one, or if that cannot be used, by scanning the data file.
+//
+// For every data file that it scans it also writes a new hint file, so
+// that the file is not scanned again next time. It returns those hint
+// files, which are still under their temporary names: the caller puts them
+// in place if the store opens, and removes them if it does not, so that an
+// Open that fails changes nothing. It returns them with an error too.
+func (db *DB) loadOlderDataFiles(numbers []int) (fresh []*hintWriter, err error) {
+	for _, number := range numbers {
+		fromHint, err := loadHintFile(db.dir, number, db.index)
+		if err != nil {
+			return fresh, err
+		}
+		if fromHint {
+			continue
+		}
+		// If the hint file cannot even be started, the data file is
+		// scanned without writing one.
+		hints, _ := newHintWriter(db.dir, number)
+		if hints != nil {
+			fresh = append(fresh, hints)
+		}
+		if err := replayOldDataFile(db.dir, number, db.index, hints); err != nil {
+			return fresh, err
+		}
+	}
+	return fresh, nil
+}
+
+// Close syncs the newest data file to disk and closes every data file. The
+// store must not be used afterwards: Put, Get and Delete then fail.
+// Closing a store from New does nothing.
 func (db *DB) Close() error {
 	if db.active == nil {
 		return nil
 	}
+	db.closed = true
+	for number, f := range db.readers {
+		// Nothing was written through f, so its Close has nothing to
+		// report that matters.
+		f.Close()
+		delete(db.readers, number)
+	}
 	return db.active.close()
 }
 
-// appendRecord writes record to the end of the newest data file. If the
-// record would take that file past the size limit, it starts the next file
-// first and writes the record there.
-func (db *DB) appendRecord(record []byte) error {
+// appendRecord writes record to the end of the newest data file and returns
+// the number of that file and the offset of the record in it. If the record
+// would take the file past the size limit, it starts the next file first
+// and writes the record there.
+func (db *DB) appendRecord(record []byte) (file int, offset int64, err error) {
 	// A file with no record in it takes any record, so that a record
 	// larger than the limit has somewhere to go.
 	empty := db.active.size <= int64(fileHeaderSize)
 	if !empty && db.active.size+int64(len(record)) > db.maxFileSize {
 		if err := db.rollover(); err != nil {
-			return err
+			return 0, 0, err
 		}
 	}
-	return db.active.append(record)
+	offset, err = db.active.append(record)
+	return db.active.number, offset, err
 }
 
-// rollover syncs and closes the newest data file and starts the next one.
+// reader returns the data file with the given number, open for reading.
+func (db *DB) reader(number int) (*os.File, error) {
+	if number == db.active.number {
+		return db.active.f, nil
+	}
+	if f, ok := db.readers[number]; ok {
+		return f, nil
+	}
+	f, err := os.Open(filepath.Join(db.dir, dataFileName(number)))
+	if err != nil {
+		return nil, fmt.Errorf("minikv: %w", err)
+	}
+	if len(db.readers) >= maxOpenReaders {
+		// Any one of them makes room: which files the next reads will
+		// want is not known.
+		for other, otherFile := range db.readers {
+			otherFile.Close()
+			delete(db.readers, other)
+			break
+		}
+	}
+	db.readers[number] = f
+	return f, nil
+}
+
+// readValue reads the record of key at l from its data file with a single
+// read, checks it, and returns its value.
+func (db *DB) readValue(key []byte, l location) ([]byte, error) {
+	f, err := db.reader(l.file)
+	if err != nil {
+		return nil, err
+	}
+	record := make([]byte, l.recordSize(key))
+	if _, err := f.ReadAt(record, l.offset); err != nil {
+		return nil, fmt.Errorf("minikv: %s: cannot read the record at offset %d: %w", f.Name(), l.offset, err)
+	}
+	value, err := valueOfRecord(record, key)
+	if err != nil {
+		return nil, fmt.Errorf("minikv: %s: corrupt record at offset %d: %w", f.Name(), l.offset, err)
+	}
+	return value, nil
+}
+
+// rollover syncs and closes the newest data file, starts the next one, and
+// writes the hint file of the one it closed.
 func (db *DB) rollover() error {
 	if err := db.active.sync(); err != nil {
 		return err
@@ -130,6 +248,11 @@ func (db *DB) rollover() error {
 	if err := old.f.Close(); err != nil {
 		return fmt.Errorf("minikv: %w", err)
 	}
+	// The hint file comes after the next data file exists, so that the
+	// newest data file, which still grows, never has one. A store works
+	// the same without a hint file, so failing to write it does not fail
+	// the Put or Delete that caused the rollover.
+	_ = writeHintFile(db.dir, old.number)
 	return nil
 }
 
@@ -140,27 +263,44 @@ func (db *DB) rollover() error {
 // and returns once the operating system has it. If that fails, Put returns the
 // error and the store keeps the value it had.
 func (db *DB) Put(key, value []byte) error {
-	if db.active != nil {
-		record, err := encodeRecord(key, value)
-		if err != nil {
-			return err
-		}
-		if err := db.appendRecord(record); err != nil {
-			return err
-		}
+	if db.active == nil {
+		db.values[string(key)] = bytes.Clone(value)
+		return nil
 	}
-	db.values[string(key)] = bytes.Clone(value)
+	record, err := encodeRecord(key, value)
+	if err != nil {
+		return err
+	}
+	file, offset, err := db.appendRecord(record)
+	if err != nil {
+		return err
+	}
+	db.index.put(key, location{file: file, offset: offset, valueLen: uint32(len(value))})
 	return nil
 }
 
 // Get returns the value stored under key, or ErrNotFound if there is none.
 // The returned slice is a copy that the caller may modify.
+//
+// In a store from Open, Get reads the record of the key from its data file
+// and checks it against its checksum. A record that cannot be read or is no
+// longer what was written is an error that names the file and the offset.
 func (db *DB) Get(key []byte) ([]byte, error) {
-	value, ok := db.values[string(key)]
+	if db.active == nil {
+		value, ok := db.values[string(key)]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		return bytes.Clone(value), nil
+	}
+	if db.closed {
+		return nil, fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
+	}
+	l, ok := db.index.get(key)
 	if !ok {
 		return nil, ErrNotFound
 	}
-	return bytes.Clone(value), nil
+	return db.readValue(key, l)
 }
 
 // Delete removes key and its value. Deleting a key that is not in the store
@@ -170,17 +310,19 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 // newest data file and returns once the operating system has it. If that fails, Delete
 // returns the error and the key stays as it was.
 func (db *DB) Delete(key []byte) error {
-	if db.active != nil {
-		// Also for a key that is not in the store.
-		record, err := encodeTombstone(key)
-		if err != nil {
-			return err
-		}
-		if err := db.appendRecord(record); err != nil {
-			return err
-		}
+	if db.active == nil {
+		delete(db.values, string(key))
+		return nil
 	}
-	delete(db.values, string(key))
+	// Also for a key that is not in the store.
+	record, err := encodeTombstone(key)
+	if err != nil {
+		return err
+	}
+	if _, _, err := db.appendRecord(record); err != nil {
+		return err
+	}
+	db.index.remove(key)
 	return nil
 }
 
@@ -188,6 +330,9 @@ func (db *DB) Delete(key []byte) error {
 // empty when the store is. The returned slices are copies that the caller
 // may modify.
 func (db *DB) Keys() [][]byte {
+	if db.active != nil {
+		return db.index.keys()
+	}
 	keys := make([][]byte, 0, len(db.values))
 	for key := range db.values {
 		keys = append(keys, []byte(key))

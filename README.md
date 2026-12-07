@@ -1,6 +1,6 @@
 # minikv
 
-A small embedded key-value store in Go that keeps its data in an append-only log, in the spirit of Bitcask. So far the library has `Put`, `Get`, `Delete` and `Keys` (`db.go`), and the shell has `put`, `get`, `delete` and `keys`. A store from `minikv.Open(dir, nil)` appends a record to `dir/000001.data` for every `Put` and `Delete`, starts `000002.data` and so on when a file is full, and reads the files back when the directory is opened again, so it holds what earlier sessions left. The shell uses such a store when it is started with `-dir`. The file format is in [DESIGN.md](DESIGN.md).
+A small embedded key-value store in Go that keeps its data in an append-only log, in the spirit of Bitcask. So far the library has `Put`, `Get`, `Delete` and `Keys` (`db.go`), and the shell has `put`, `get`, `delete` and `keys`. A store from `minikv.Open(dir, nil)` appends a record to `dir/000001.data` for every `Put` and `Delete`, starts `000002.data` and so on when a file is full, and reads the files back when the directory is opened again, so it holds what earlier sessions left. Only the keys are kept in memory, each with the place of its record in the files; `Get` reads the value from the file. The shell uses such a store when it is started with `-dir`. The file format is in [DESIGN.md](DESIGN.md).
 
     go build -o bin/minikv ./cmd/minikv
     ./bin/minikv -dir data
@@ -11,6 +11,8 @@ A data file may grow to 64 MiB before the next one is started. `-max-file-size` 
 
     ./bin/minikv -dir data -max-file-size 60
     ls -l data
+
+Next to each data file that is full there is a hint file, `000001.hint` for `000001.data`. It lists the keys of the data file and where their records are, and the next start reads it instead of the data file, which is faster. A hint file that is missing or damaged is written again at the next start.
 
 In the library the limit is `minikv.Options{MaxFileSize: 60}`, passed to `Open`.
 

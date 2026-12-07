@@ -44,15 +44,15 @@ Not in v1, planned for later stages:
 
 In from the first version:
 
-- **Numbered data files**, such as `000012.data`. Files replay in number order, and a sidecar file such as `000012.hint` can pair with a data file later.
+- **Numbered data files**, such as `000012.data`. Files replay in number order, and a data file that is full gets a hint file with the same number next to it, `000012.hint`.
 - **A header on every data file** with a magic number and a version byte, so later format changes can be detected and handled.
 
 ### Rollover
 
 - **The limit** is `Options.MaxFileSize`, in bytes, 64 MiB by default. It is not stored with the data, so a store can be opened with a different limit each time.
-- **When:** before a `Put` or `Delete` writes its record. If the record would take the newest file past the limit, that file is synced and closed, the next number is created with its header, and the record goes there. A file therefore never grows past the limit, and may reach it exactly.
+- **When:** before a `Put` or `Delete` writes its record. If the record would take the newest file past the limit, that file is synced and closed, the next number is created with its header, the hint file of the closed file is written, and the record goes to the new file. A file therefore never grows past the limit, and may reach it exactly.
 - **A record larger than the limit** is still written, alone in a file of its own. A file that holds no record yet takes any record, so no file is left with only a header.
-- **Older files are never written again.** The store holds no open handle on them, and `Open` opens them for reading only. Their permissions on disk are not changed.
+- **Older files are never written again.** The store opens them for reading only, in `Open` to scan them and later when `Get` reads a record from one. Their permissions on disk are not changed.
 - **On open** the data files are found by name and read in number order; the highest number is the newest, and new records go to it. The numbers need not be consecutive, since compaction will leave gaps. A name that `%06d.data` would not produce is not a data file, and anything that is not a data file is ignored.
 
 ### File header
@@ -84,17 +84,87 @@ Records follow the header with nothing between them. A record is a 13-byte heade
 - CRC-32C rather than the IEEE polynomial: it detects more errors and Go's `hash/crc32` uses the CPU instruction for it.
 - The 32-bit length fields cap a key and a value at 4 GiB − 1 each. Lower limits are still open.
 
-## Hint files (deferred)
+## Index and reads
 
-A hint file holds only what a scan of its data file would produce (key, offset, size), so adding hints later needs no change to the data file format. A missing or corrupt hint falls back to scanning.
+As built. A store from `Open` holds no values in memory, only the index.
 
-When they are added:
+- **An index entry** is the number of the data file, the offset at which the record starts (at its header), and the length of the value. With the key, that gives the size of the record. It is 24 bytes for each key, on top of the key itself.
+- **`Put`** appends the record and then points the key at it. **`Delete`** appends the tombstone and then removes the key from the index. **`Open`** does the same for every record it scans.
+- **`Get` reads the whole record with one `ReadAt`**: header, key and value. It checks the checksum, and that the record is a put of the key with the expected lengths, before returning the value. A record that cannot be read or does not pass is an error that names the file and the offset; the key stays in the index, and other keys are not affected.
+- **Why check on every read:** a record can go bad after `Open` has scanned it, and `Open` does not read an older file that has a hint file at all, so the read is the only place left that sees the bytes. The cost is reading the key along with the value and one CRC-32C.
+- **No cache of values.** Repeated reads of a key are served by the operating system's cache.
+- **File handles.** Records in the newest file are read through the handle that appends to it. An older file is opened for reading the first time `Get` needs it and stays open. At most 128 older files are open at a time; when one more is needed, one of the open ones is closed, picked at random. At the default file size that covers 8 GiB of data before anything is closed.
+- **`Keys`** lists the keys of the index and sorts them on every call.
+- **A store from `New`** has no files, so it keeps its keys and values in a map as before.
 
-- Write the hint to a temporary name, checksum it, and rename it into place, so a half-written hint is never trusted.
-- Bitcask only writes hints during merge. For reliably fast startup, also write one when a file is closed at rollover. Those files can contain deletes, so the hint format needs a tombstone flag.
-- A cheaper step to try first: verify checksums only in the newest file and read just the record headers of older files.
+## Hint files
 
-The startup benchmark decides when this is worth doing.
+A hint file holds only what a scan of its data file would produce: every key with the place of its record, and no values. It needs no change to the data file format. `Open` builds the index from the hint file of a data file instead of scanning the data file, and scans where there is no hint file it can use.
+
+As built:
+
+- **When.** Bitcask only writes hints during merge. minikv writes one at rollover, for the data file that has just been closed, so that every file but the newest can have one. `Open` writes one for an older data file that it had to scan (see Opening with hint files). Closing the store writes none: the newest file goes on growing in the next session.
+- **After the next data file exists.** The order at rollover is: sync and close the full file, create the next one, write the hint. A hint file therefore never belongs to the newest data file. If the process dies in between, the closed file has no hint, which is the harmless way round.
+- **At rollover, by scanning the closed data file again**, checksums included, with the code that `Open` scans with. The hint is then what a scan gives by construction, also for records that an earlier session wrote, and it costs no memory while the file fills. The price is reading the file once more at rollover, normally from the operating system's cache. A data file that does not scan cleanly from its header to its last record gets no hint.
+- **One entry for every record, in file order**, tombstones included, and overwritten records too. A closed file can hold the delete of a key that an older file holds, so leaving tombstones out would bring deleted keys back. Nothing is merged; compaction is what removes dead records.
+- **Temporary name, sync, rename.** The hint is written to `000012.hint.tmp`, synced, and renamed to `000012.hint`, replacing a hint file that is there. A file with the real name is never half written. The whole file is covered by one checksum, so a hint that is damaged later can be told from a good one.
+- **A hint that cannot be written is skipped.** The `Put` or `Delete` that caused the rollover succeeds, the temporary file is removed, and the store carries on without that hint. Nothing reports the failure yet.
+
+### Hint file layout
+
+Integers are little-endian. A 5-byte header, as in a data file:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | Magic number: the ASCII bytes `MKVH` (`4d 4b 56 48`) |
+| 4 | 1 | Format version, currently `1` |
+
+Then one entry for each record of the data file:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | Flags. Bit 0 marks a tombstone; the other bits are zero |
+| 1 | 4 | Key length in bytes |
+| 5 | 4 | Value length in bytes, zero for a tombstone |
+| 9 | 8 | Offset in the data file at which the record starts |
+| 17 | | Key |
+
+Then a 20-byte trailer:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | Number of entries |
+| 8 | 8 | Size of the data file in bytes |
+| 16 | 4 | CRC-32C (Castagnoli) of every byte of the hint file before this field |
+
+- An entry is what an index entry needs: the offset is that of the record, where its header starts, and the value length gives its size together with the key. That is the location `Get` reads from.
+- The offset is 8 bytes because a data file can pass 4 GiB: the limit is settable, and a single record can be larger than it.
+- The trailer says how long the data file was and how many records it had when it was closed. That is what `Open` needs in order to notice an older file that was cut exactly on a record boundary (see Recovery), and to refuse a hint that does not belong to the data file beside it.
+- One checksum for the whole file, not one for each entry: a hint is used whole or not at all.
+
+### Opening with hint files
+
+As built. For every data file but the newest, in number order, `Open` looks for the hint file with the same number.
+
+- **A good hint file is used in place of the data file.** Its entries go into the index in order, as the records of a scan would: a put points its key at the record, a tombstone removes its key. The data file is opened only for its header and its size; its records are not read.
+- **Good means all of it.** The hint file is read whole and checked before any entry is used: the header, the checksum over the whole file, no unknown flag, no tombstone with a value length, the number of entries in the trailer, and that the entries account for every byte of the data file after its header. The first record must start at offset 5, each next one where the one before it ends, and the last must end at the size in the trailer.
+- **The data file must be as long as the hint file says.** If it is longer, the hint is of an earlier state of the file and is not used. If it is shorter, the file has lost its end: `Open` fails and names both files. This is the one case in which a hint file makes `Open` fail. It includes a cut exactly on a record boundary, which a scan cannot see.
+- **Anything else falls back to scanning the data file**, which then decides as before: no hint file, a hint file that cannot be read, is cut short, is damaged, or is of another version, and a data file whose own header is wrong.
+- **A data file that had to be scanned gets a new hint file**, so that it is not scanned again on the next start. The hint is written during that scan, from the records as they are read, under the temporary name, and synced. The new hint files get their real names, replacing the ones that were not used, only after every file has been read and the store is open. If `Open` fails, they are removed instead, so a failed `Open` still changes nothing in the directory. A hint that cannot be written or put in place is skipped, as at rollover, and its data file is scanned again next time.
+- **The newest data file is always scanned**, and a hint file with its number is not looked at. The store never writes one, and the newest file is the one that can end in a torn write.
+- **Otherwise `Open` writes nothing**, as before, apart from repairing the newest data file. A store whose hint files are all good is opened without a write.
+
+What this changes about damage, compared with scanning everything:
+
+- **`Open` no longer finds a damaged record in an older data file that has a good hint file.** It does not read those bytes. `Get` finds it when it reads the record, by the checksum, and fails for that key. A damaged record that the store no longer needs, because it was overwritten or deleted later, is not found at all until compaction reads it.
+- **A hint file is trusted for what it says.** Its checksum guards against damage, not against a hint file that is whole and wrong, for instance one copied from another store. Such a file can hide keys or list keys that are not there. It cannot make `Get` return another key's value: `Get` checks that the record it reads is a put of the key it was asked for.
+
+### Still to do
+
+- The cheaper step that was planned first, verifying checksums only in the newest file and reading just the record headers of older files, has not been tried. It would still help for data files that have no hint.
+- A hint for the file that compaction writes.
+- `Open` removes a `.hint.tmp` file that a crash left behind. Today it only replaces the one of a data file that it writes a hint for.
+- Writing the hint in the background if the pause at rollover matters; the closed file no longer changes.
 
 ## Durability
 
@@ -117,12 +187,12 @@ The default is not fsync on every write because of its cost. Appending 128-byte 
 
 ## Recovery
 
-On open, the data files are scanned in number order to rebuild the index.
+On open, the index is rebuilt from the data files in number order. These rules are for a data file that `Open` scans: the newest one, and every older one without a hint file it can use. What `Open` does with a hint file, and what it then no longer sees, is under Hint files.
 
 - **A bad or incomplete record at the tail of the newest file** is a torn write. The file is truncated there and the store opens.
 - **A bad checksum anywhere else** is corruption. `Open` returns an error naming the file and offset, and does not drop data silently.
 
-As built, with no index yet: `Open` reads every data file from start to end, in number order, and replays every put and tombstone into the in-memory map of keys and values. The two rules above come out as follows. Only the newest file is ever repaired. In an older file, a record that is cut short, a last record that fails its checksum, and a missing or incomplete file header all make `Open` fail.
+As built: `Open` reads every data file that it scans from start to end, in number order, checks every checksum, and replays every put and tombstone into the index. It reads the values to check them but does not keep them. The two rules above come out as follows. Only the newest file is ever repaired. In an older file, a record that is cut short, a last record that fails its checksum, and a missing or incomplete file header all make `Open` fail.
 
 - **Torn write, cut off:** the last record runs past the end of the file (its header is incomplete, or its lengths ask for more bytes than are left), or it ends exactly at the end of the file and fails its checksum.
 - **Corruption, `Open` fails:** a record fails its checksum and more bytes follow it. The file is not changed.
@@ -133,7 +203,7 @@ Three cases the scan cannot get right with the current format:
 
 - **A damaged length in the middle of the file that points past the end** looks exactly like a torn write at the tail. `Open` truncates there, and the records after it are lost without an error. A second checksum over the record header alone would tell the two apart, at the cost of a format change.
 - **A tail of zeros longer than one record header**, which some filesystems leave after a power loss when the file was extended but the data never reached the disk, is reported as corruption rather than cut off, because bytes follow the bad record. `Open` fails; nothing is lost, but the file needs fixing by hand.
-- **An older file cut exactly on a record boundary** looks complete. `Open` succeeds, and the records after the cut are missing without an error. A cut anywhere inside a record or inside the file header is caught. Nothing in the format says how many records or bytes a finished file should hold; a record count, length or checksum for each closed file would, and the hint file written at rollover is a natural place for it. In the newest file the same cut cannot be told from a store that simply stopped there, so this is only about older files.
+- **An older file cut exactly on a record boundary** looks complete. `Open` succeeds, and the records after the cut are missing without an error. A cut anywhere inside a record or inside the file header is caught. Nothing in the format says how many records or bytes a finished file should hold; a record count, length or checksum for each closed file would. The hint file written at rollover records the size of its data file, and `Open` fails when the data file is shorter than that, wherever the cut is. The gap is left only for an older file that has no hint file. In the newest file the same cut cannot be told from a store that simply stopped there, so this is only about older files.
 
 ## Repository layout
 
@@ -148,6 +218,7 @@ minikv/
   datafile.go         numbered files, file header, append and read
   index.go            in-memory key → location map
   recover.go          startup scan, truncating a torn tail
+  hint.go             hint file layout, writing one for a closed data file
   lock.go             directory lock
   *_test.go
   cmd/minikv/
@@ -192,10 +263,12 @@ Not testable here:
 ## Open
 
 - **Limits and defaults:** maximum key and value sizes below the 4 GiB − 1 that the record format allows, and whether an empty key is allowed. The default maximum file size is 64 MiB.
-- **Durable file creation:** the directory is not synced after a data file is created, so after a power loss a new file can be missing altogether. This belongs with the sync modes.
-- **Recovery gaps:** whether to add a checksum over the record header, so a damaged length in the middle of a file is not taken for a torn tail; whether a tail of zeros should be cut off instead of failing `Open`; and how to notice an older file that was cut exactly on a record boundary. All three are described under Recovery.
+- **Durable file creation:** the directory is not synced after a data file is created, so after a power loss a new file can be missing altogether. The same goes for the rename of a hint file. This belongs with the sync modes.
+- **Hint files:** how a hint file that could not be written is reported, since the write that caused it succeeds; whether the hint is written in the background; and the items under Hint files, Still to do.
+- **Recovery gaps:** whether to add a checksum over the record header, so a damaged length in the middle of a file is not taken for a torn tail; whether a tail of zeros should be cut off instead of failing `Open`; and how to notice an older file without a hint file that was cut exactly on a record boundary. All three are described under Recovery.
 - **Tombstones for missing keys:** whether `Delete` skips the tombstone when the key is not in the store, now that `Open` reads the file back.
 - **Compaction:** what triggers it, how the merged file is numbered, and how a crash in the middle is recovered.
 - **Range scans:** ordered index or sort on demand, the scan API, and what a scan sees when writes happen during it.
-- **The library API in detail.** Settled: keys and values are `[]byte`, `Get` returns `ErrNotFound` for a missing key, deleting a missing key succeeds, and `Keys` lists every key in byte order. `Open(dir string, options *Options) (*DB, error)` creates the directory if it is missing; `nil` options and the zero value of each field mean the default. Still open: the other error values (the errors from `Open` and `Put` are plain messages so far), what a store does after `Close`, and whether the in-memory `New()` stays.
+- **The library API in detail.** Settled: keys and values are `[]byte`, `Get` returns `ErrNotFound` for a missing key, deleting a missing key succeeds, and `Keys` lists every key in byte order. `Open(dir string, options *Options) (*DB, error)` creates the directory if it is missing; `nil` options and the zero value of each field mean the default. Still open: the other error values (the errors from `Open` and `Put`, and from `Get` for a record that is damaged or cannot be read, are plain messages so far), what a store does after `Close` (as built, `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed`, and `Keys` still lists the keys), and whether the in-memory `New()` stays.
+- **Reads and concurrency:** `Get` opens and closes the handles of older files as it goes, so it changes the store's state. When the store becomes safe for concurrent readers, that set of handles needs its own lock, and a handle must not be closed while another reader uses it.
 - **Shell input:** whether the shell needs a way to type a key that contains spaces, or a value that is empty or starts or ends with a space.

@@ -204,8 +204,10 @@ func TestMaxFileSizeFlagSpreadsTheStoreOverFiles(t *testing.T) {
 	// file of at most 40 bytes holds two.
 	wantRun(t, "put k1 v1\nput k2 v2\nput k3 v3\nput k4 v4\nput k5 v5\ndelete k2\n", "OK\nOK\nOK\nOK\nOK\nOK\n",
 		"-dir", dir, "-max-file-size", "40")
-	if got, want := dataFiles(t, dir), []string{"000001.data", "000002.data", "000003.data"}; !slices.Equal(got, want) {
-		t.Fatalf("the store directory holds %q, want %q", got, want)
+	// The two files that are full each have a hint file.
+	files := []string{"000001.data", "000001.hint", "000002.data", "000002.hint", "000003.data"}
+	if got := dataFiles(t, dir); !slices.Equal(got, files) {
+		t.Fatalf("the store directory holds %q, want %q", got, files)
 	}
 
 	// The next run finds everything, with the same limit, another one, or
@@ -217,8 +219,8 @@ func TestMaxFileSizeFlagSpreadsTheStoreOverFiles(t *testing.T) {
 
 	// With the default limit the store only adds to its newest file.
 	wantRun(t, "put k6 v6\nput k7 v7\nput k8 v8\n", "OK\nOK\nOK\n", "-dir", dir)
-	if got := dataFiles(t, dir); len(got) != 3 {
-		t.Fatalf("the store directory holds %q, want the same three files", got)
+	if got := dataFiles(t, dir); !slices.Equal(got, files) {
+		t.Fatalf("the store directory holds %q, want the same files as before, %q", got, files)
 	}
 	wantRun(t, "get k8\n", "v8\n", "-max-file-size", "40", "-dir", dir)
 }

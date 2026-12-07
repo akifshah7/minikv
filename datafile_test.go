@@ -405,8 +405,12 @@ func TestPutAndDeleteAfterCloseFail(t *testing.T) {
 		t.Fatalf("Delete after Close: got error %v, want os.ErrClosed", err)
 	}
 	wantKeys(t, db, "before")
-	wantValue(t, db, "before", "1")
 	wantRecords(t, filepath.Join(dir, dataFileName), []record{putRecord("before", "1")})
+
+	// A closed store cannot read its values any more; a new one can.
+	db = mustOpen(t, dir)
+	defer db.Close()
+	wantState(t, db, map[string]string{"before": "1"})
 }
 
 func TestCloseOfInMemoryStore(t *testing.T) {
