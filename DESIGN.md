@@ -103,7 +103,7 @@ A hint file holds only what a scan of its data file would produce: every key wit
 
 As built:
 
-- **When.** Bitcask only writes hints during merge. minikv writes one at rollover, for the data file that has just been closed, so that every file but the newest can have one. `Open` writes one for an older data file that it had to scan (see Opening with hint files). Closing the store writes none: the newest file goes on growing in the next session.
+- **When.** Bitcask only writes hints during merge. minikv writes one at rollover, for the data file that has just been closed, so that every file but the newest can have one. `Open` writes one for an older data file that it had to scan (see Opening with hint files), and `Merge` writes one with every data file that it writes (see Merge). Closing the store writes none: the newest file goes on growing in the next session.
 - **After the next data file exists.** The order at rollover is: sync and close the full file, create the next one, write the hint. A hint file therefore never belongs to the newest data file. If the process dies in between, the closed file has no hint, which is the harmless way round.
 - **At rollover, by scanning the closed data file again**, checksums included, with the code that `Open` scans with. The hint is then what a scan gives by construction, also for records that an earlier session wrote, and it costs no memory while the file fills. The price is reading the file once more at rollover, normally from the operating system's cache. A data file that does not scan cleanly from its header to its last record gets no hint.
 - **One entry for every record, in file order**, tombstones included, and overwritten records too. A closed file can hold the delete of a key that an older file holds, so leaving tombstones out would bring deleted keys back. Nothing is merged; compaction is what removes dead records.
@@ -152,19 +152,51 @@ As built. For every data file but the newest, in number order, `Open` looks for 
 - **Anything else falls back to scanning the data file**, which then decides as before: no hint file, a hint file that cannot be read, is cut short, is damaged, or is of another version, and a data file whose own header is wrong.
 - **A data file that had to be scanned gets a new hint file**, so that it is not scanned again on the next start. The hint is written during that scan, from the records as they are read, under the temporary name, and synced. The new hint files get their real names, replacing the ones that were not used, only after every file has been read and the store is open. If `Open` fails, they are removed instead, so a failed `Open` still changes nothing in the directory. A hint that cannot be written or put in place is skipped, as at rollover, and its data file is scanned again next time.
 - **The newest data file is always scanned**, and a hint file with its number is not looked at. The store never writes one, and the newest file is the one that can end in a torn write.
-- **Otherwise `Open` writes nothing**, as before, apart from repairing the newest data file. A store whose hint files are all good is opened without a write.
+- **Left-over temporary files are removed.** A hint file is written as `000012.hint.tmp` and a merged data file as `000012.data.tmp`, and each gets its real name when it is complete. A file with such a name that is in the directory when it is opened was left by a program that stopped before that: in a rollover, in an `Open` that wrote hint files, or in a merge. Nothing ever reads it. `Open` removes every one of them, whatever its number, as its last step, when the store is open and its own new hint files are in place; an `Open` that fails removes nothing. Only regular files with exactly such a name go: `%06d.data.tmp` or `%06d.hint.tmp`. One that cannot be removed stays, and nothing reports it.
+- **Otherwise `Open` writes nothing**, as before, apart from repairing the newest data file. A store whose hint files are all good, and that has no left-over temporary files, is opened without a write.
 
 What this changes about damage, compared with scanning everything:
 
-- **`Open` no longer finds a damaged record in an older data file that has a good hint file.** It does not read those bytes. `Get` finds it when it reads the record, by the checksum, and fails for that key. A damaged record that the store no longer needs, because it was overwritten or deleted later, is not found at all until compaction reads it.
+- **`Open` no longer finds a damaged record in an older data file that has a good hint file.** It does not read those bytes. `Get` finds it when it reads the record, by the checksum, and fails for that key. A damaged record that the store no longer needs, because it was overwritten or deleted later, is not found at all: `Merge` does not read it either, and drops it.
 - **A hint file is trusted for what it says.** Its checksum guards against damage, not against a hint file that is whole and wrong, for instance one copied from another store. Such a file can hide keys or list keys that are not there. It cannot make `Get` return another key's value: `Get` checks that the record it reads is a put of the key it was asked for.
 
 ### Still to do
 
 - The cheaper step that was planned first, verifying checksums only in the newest file and reading just the record headers of older files, has not been tried. It would still help for data files that have no hint.
-- A hint for the file that compaction writes.
-- `Open` removes a `.hint.tmp` file that a crash left behind. Today it only replaces the one of a data file that it writes a hint for.
 - Writing the hint in the background if the pause at rollover matters; the closed file no longer changes.
+
+## Merge
+
+As built. `Merge()` rewrites every data file but the newest, so that together they hold nothing but the record of the current value of each key. What the store holds is the same before and after. It runs when it is called; nothing starts it by itself.
+
+- **What is kept is what the index points at.** A record in an older file is current exactly when the index has its location. Everything else in those files goes: records that a later put replaced, whether that put is in an older file or in the newest one, records of keys that were deleted, and every tombstone. Dropping the tombstones is safe because all the older files are merged at once, so no file that stays can hold a record that one of them deleted. A tombstone in the newest file stays where it is.
+- **Only the records that are kept are read**, each with one `ReadAt`, and checked as `Get` checks them. The older files are not scanned. A damaged record that is no longer current is therefore not noticed and goes with the rest. A damaged record that is current makes `Merge` fail with the file and the offset, before anything has changed, and it will fail again until that key is put again or deleted.
+- **In the order in which they were written**, by file number and offset, into new data files that are filled up to `MaxFileSize` as `Put` fills them.
+- **The merged files are numbered from `000001`.** They have to sort before the newest file, because the file number is the only thing that orders records, and the numbers below the newest file are normally all taken by the old files. So the merged files reuse those numbers. The newest file keeps its number, which usually leaves a gap between the last merged file and it; the next file after a rollover is still the highest number plus one.
+- **A merged file never gets a number above that of an old file that one of its records comes from.** The next merged file is started only when the current one is full and the record to be written comes from an old file with a higher number than the current merged file has. Otherwise the current file takes the record and goes over the limit. With the limit that the old files were written with this changes nothing, since the records that are kept never need more files than they were in. It matters when the limit is smaller now: the numbers below the newest file cannot run out. And it is what makes the next point hold.
+- **The files are replaced one at a time, and every step leaves a whole store.** First all merged files are written under temporary names, `000001.data.tmp` with `000001.hint.tmp`, synced and closed. Until then nothing has changed, and a failure removes them. Then, lowest number first, for each merged file: the hint file of the old data file with that number is removed, the merged file is renamed over that data file, its hint file is renamed into place, and the index is pointed at the records in it. Last, the old files with higher numbers than the merged files are removed: first all their hint files, then the data files, lowest first. When merged file n takes the place of old file n, every current record from the old files up to n is in a merged file that is already in place, and the old files that are left replay after the merged ones as they did before. So the files in the directory give the same store after every step, and the index agrees with them.
+- **A deleted key cannot come back half-way.** The tombstones are dropped, so there are moments at which the tombstone of a key is no longer in any file. By then the value is gone too: a tombstone is always in a later record than the value it deletes, so in the same file or in one with a higher number, and old files are replaced and removed lowest number first, while the merged files never hold the key at all. A tombstone in the newest file stays. A test stops a merge at every step with the value and the tombstone in every such position and looks for the key.
+- **A program that dies during the replacement** therefore leaves a directory that opens as the same store, with no recovery step: `Open` reads the mix of merged and old files like any other files, and writes the hint files that are missing. This is tested by copying the directory after every step of a merge and opening the copy; `Merge` calls a function between its steps for that, which only tests set. If it dies earlier, while it writes the merged files, only temporary files are left, some whole and one cut short. The next `Open` removes them, and the directory is as it was before the merge; the temporary files of merged files that a later death left not yet in place go the same way (see Opening with hint files).
+- **A power loss during the replacement** leaves such a directory too. A rename or a remove is only sure to be on disk once the directory has been synced, and of the ones made since the last sync any may be missing afterwards, a later one no less than an earlier one. So `Merge` syncs the directory after every step that a later step relies on:
+  - before the first step, because nothing else in minikv syncs the directory, and the newest data file may have been created only just;
+  - after the old hint file of a number is removed, before the merged data file is renamed to that number;
+  - after that rename, before its hint file is renamed into place and before the next merged file is dealt with;
+  - after the hint files of the old files that are left over have been removed, all in one go, before the first of those data files is removed;
+  - after each of those data files is removed, before the next.
+
+  The hint file of a merged file is not synced for its own sake: if a power loss takes it away again, `Open` writes it. That is 2 syncs of the directory, plus up to 2 for each merged file and 1 for each old file that is left over.
+- **The newest data file is synced before anything is dropped.** A record in an older file is out of date because the newest file holds a later record of its key, and nothing else has synced that record yet: there are no sync modes, and `Put` only hands it to the operating system. Without this sync, a power loss after a merge could take the later record after the merge had removed the earlier one, and the key would have neither value.
+- **How this is tested.** No test cuts the power. A test follows `Merge` through the function it calls between its steps, keeps the directory as it was at the last sync and the changes made since, and opens every directory that is that one with some of those changes; with more than four changes since the last sync, which only the hint files of the left-over files reach, it opens a sample. It also requires both syncs above to come before the first change. Taking out any one of the syncs makes it fail. The test takes `Merge` at its word that it synced: it does not see the `fsync` calls themselves, which needs the file interface.
+- **A failure during the replacement** returns the error and leaves a mix of merged and old files that is a correct store, in memory and on disk. The merged files that were not put in place are removed. The next `Merge` starts from what is there.
+- **A hint file is never next to a data file that it does not belong to.** The old one goes before the data file is replaced and the new one comes after. The hint file is written as the merged file is written, without reading it again. One that cannot be written or put in place is skipped, as at rollover, and `Open` writes it.
+- **Every older file that is open for reading is closed** before the files are replaced.
+- **Memory.** While it runs, `Merge` holds a list of the keys in the older files with their locations, 40 bytes for each key. The keys themselves are those of the index, not copies.
+
+Not done:
+
+- **Reads and writes during a merge.** The store is not safe for concurrent use, and `Merge` runs from start to end before it returns.
+- **A merge that would drop nothing still copies everything.** `Merge` does not look at how much it would gain.
+- **Nothing starts a merge**, and the shell has no command for it.
 
 ## Durability
 
@@ -219,6 +251,7 @@ minikv/
   index.go            in-memory key → location map
   recover.go          startup scan, truncating a torn tail
   hint.go             hint file layout, writing one for a closed data file
+  merge.go            Merge: rewriting the older data files
   lock.go             directory lock
   *_test.go
   cmd/minikv/
@@ -246,7 +279,7 @@ The shell holds the store open for a long time, so between operations it relies 
 
 There is no Bitcask to compare against and no test libraries. The reference for correct behaviour is a Go `map`. Everything uses `testing`, built-in fuzzing and the race detector. Test data goes in `t.TempDir()` and stays small.
 
-1. **Model test against a map (the main test).** Long random sequences of put, get, delete and close-and-reopen run against both minikv and a `map[string][]byte`, compared after every step. A fixed seed makes failures reproducible; `go test -fuzz` can generate sequences too. Merge joins as one more random operation when it exists.
+1. **Model test against a map (the main test).** Long random sequences of put, get, delete and close-and-reopen run against both minikv and a `map[string][]byte`, compared after every step. A fixed seed makes failures reproducible; `go test -fuzz` can generate sequences too. Merge is in it as well: a second run of the model test merges, reopens, or does both at the moments at which the first only reopens.
 2. **Torn-write test.** Write a small log, truncate the newest file at every possible byte length, and reopen each time. The store must open and contain exactly the records completely written before the cut.
 3. **Kill test.** A child process writes keys and reports each one after `Put` returns. It is killed with SIGKILL at a random moment; after reopening, every reported key must be present. The test binary re-runs itself as the child.
 4. **Format tests.** Encoded records and file headers compared against bytes written by hand in the test; a fuzzed decoder that must never panic; a clear error for a wrong magic number or unknown version.
@@ -257,17 +290,17 @@ File access goes through a small internal interface so tests can count sync call
 
 Not testable here:
 
-- Real power loss. Truncation simulates a lost tail, but not a disk or filesystem that reorders or lies about writes.
+- Real power loss. Truncation simulates a lost tail, and the merge test simulates renames and removes that were not synced, but neither a disk or filesystem that lies about what it has written.
 - Compatibility with real Bitcask, which is not a goal.
 
 ## Open
 
 - **Limits and defaults:** maximum key and value sizes below the 4 GiB − 1 that the record format allows, and whether an empty key is allowed. The default maximum file size is 64 MiB.
-- **Durable file creation:** the directory is not synced after a data file is created, so after a power loss a new file can be missing altogether. The same goes for the rename of a hint file. This belongs with the sync modes.
+- **Durable file creation:** the directory is not synced after a data file is created, so after a power loss a new file can be missing altogether. The same goes for the rename of a hint file. This belongs with the sync modes. `Merge` is the one place that syncs the directory so far.
 - **Hint files:** how a hint file that could not be written is reported, since the write that caused it succeeds; whether the hint is written in the background; and the items under Hint files, Still to do.
 - **Recovery gaps:** whether to add a checksum over the record header, so a damaged length in the middle of a file is not taken for a torn tail; whether a tail of zeros should be cut off instead of failing `Open`; and how to notice an older file without a hint file that was cut exactly on a record boundary. All three are described under Recovery.
 - **Tombstones for missing keys:** whether `Delete` skips the tombstone when the key is not in the store, now that `Open` reads the file back.
-- **Compaction:** what triggers it, how the merged file is numbered, and how a crash in the middle is recovered.
+- **Compaction:** what triggers `Merge`, how a crash in the middle is recovered, whether a merge that would gain nothing is skipped, and how reads and writes go on while it runs. How the merged files are numbered is settled, see Merge.
 - **Range scans:** ordered index or sort on demand, the scan API, and what a scan sees when writes happen during it.
 - **The library API in detail.** Settled: keys and values are `[]byte`, `Get` returns `ErrNotFound` for a missing key, deleting a missing key succeeds, and `Keys` lists every key in byte order. `Open(dir string, options *Options) (*DB, error)` creates the directory if it is missing; `nil` options and the zero value of each field mean the default. Still open: the other error values (the errors from `Open` and `Put`, and from `Get` for a record that is damaged or cannot be read, are plain messages so far), what a store does after `Close` (as built, `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed`, and `Keys` still lists the keys), and whether the in-memory `New()` stays.
 - **Reads and concurrency:** `Get` opens and closes the handles of older files as it goes, so it changes the store's state. When the store becomes safe for concurrent readers, that set of handles needs its own lock, and a handle must not be closed while another reader uses it.

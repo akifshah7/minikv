@@ -7,7 +7,9 @@
 // record in the files, but no values: Get reads the value from the file.
 // A data file that is full gets a hint file next to it, which lists its
 // keys and where their records are, and Open reads that instead of the
-// data file. A store from New keeps everything in memory only.
+// data file. Merge rewrites the files that are full so that they hold only
+// the current value of each key. A store from New keeps everything in
+// memory only.
 package minikv
 
 import (
@@ -49,6 +51,8 @@ type DB struct {
 	// maxOpenReaders of them.
 	readers map[int]*os.File
 	closed  bool
+	// afterMergeStep is nil, except in tests. See mergeStep.
+	afterMergeStep func(what string)
 }
 
 // New returns an empty store that lives in memory only.
@@ -72,7 +76,14 @@ func New() *DB {
 // the hint file instead of the data file. It reads the data file itself if
 // it is the newest, if it has no hint file, or if its hint file is damaged
 // or does not match it, and in the last two cases it writes the hint file
-// again once the store is open. Other files in dir are ignored.
+// again once the store is open.
+//
+// A hint file and the data files of a merge are written under temporary
+// names, 000001.hint.tmp and 000001.data.tmp, and renamed when they are
+// complete. Files with such names that are in dir when it is opened were
+// left by a program that stopped before it got that far. Nothing reads
+// them, and Open removes them once the store is open. Other files in dir
+// are ignored.
 //
 // A record at the very end of the newest file that is incomplete or fails
 // its checksum is taken for a write that a crash cut short, and Open
@@ -91,7 +102,7 @@ func Open(dir string, options *Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("minikv: %w", err)
 	}
-	numbers, err := listDataFiles(dir)
+	numbers, leftovers, err := listDataFiles(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +113,7 @@ func Open(dir string, options *Options) (*DB, error) {
 		if err != nil {
 			return nil, err
 		}
+		removeLeftovers(dir, leftovers)
 		return db, nil
 	}
 	fresh, err := db.loadOlderDataFiles(numbers[:len(numbers)-1])
@@ -122,6 +134,11 @@ func Open(dir string, options *Options) (*DB, error) {
 			hints.discard()
 		}
 	}
+	// Last, and only now that the store is open: an Open that fails
+	// changes nothing. The hint files written above had temporary names
+	// too, some of them names that were in the directory before, and by
+	// now each has its real name or is gone.
+	removeLeftovers(dir, leftovers)
 	return db, nil
 }
 
@@ -164,13 +181,18 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
+	db.closeReaders()
+	return db.active.close()
+}
+
+// closeReaders closes the older data files that are open for reading.
+func (db *DB) closeReaders() {
 	for number, f := range db.readers {
 		// Nothing was written through f, so its Close has nothing to
 		// report that matters.
 		f.Close()
 		delete(db.readers, number)
 	}
-	return db.active.close()
 }
 
 // appendRecord writes record to the end of the newest data file and returns
@@ -222,15 +244,28 @@ func (db *DB) readValue(key []byte, l location) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	record := make([]byte, l.recordSize(key))
+	_, value, err := readRecord(f, key, l, nil)
+	return value, err
+}
+
+// readRecord reads the record of key at l from the data file f with a
+// single read and checks it. It returns the record and the value, which is
+// a part of the record. The record is read into buf if that is large
+// enough.
+func readRecord(f *os.File, key []byte, l location, buf []byte) (record, value []byte, err error) {
+	size := l.recordSize(key)
+	if int64(cap(buf)) < size {
+		buf = make([]byte, size)
+	}
+	record = buf[:size]
 	if _, err := f.ReadAt(record, l.offset); err != nil {
-		return nil, fmt.Errorf("minikv: %s: cannot read the record at offset %d: %w", f.Name(), l.offset, err)
+		return nil, nil, fmt.Errorf("minikv: %s: cannot read the record at offset %d: %w", f.Name(), l.offset, err)
 	}
-	value, err := valueOfRecord(record, key)
+	value, err = valueOfRecord(record, key)
 	if err != nil {
-		return nil, fmt.Errorf("minikv: %s: corrupt record at offset %d: %w", f.Name(), l.offset, err)
+		return nil, nil, fmt.Errorf("minikv: %s: corrupt record at offset %d: %w", f.Name(), l.offset, err)
 	}
-	return value, nil
+	return record, value, nil
 }
 
 // rollover syncs and closes the newest data file, starts the next one, and

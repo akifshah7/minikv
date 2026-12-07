@@ -1,6 +1,6 @@
 # minikv features
 
-Everything planned, in the order it gets built. As of 2026-12-07 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
+Everything planned, in the order it gets built. As of 2026-12-07 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. `Merge` rewrites the data files that are full so that they hold only the current value of each key; it runs when the program calls it. A program that dies in the middle of it, or a power loss, leaves a directory that opens as the same store; both are tested step by step, the power loss by leaving out changes that were not synced yet. `Open` removes the temporary files that such a merge leaves behind. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
 
 Stages 1 to 3 are v1. Stages 4 to 6 come after it.
 
@@ -30,7 +30,7 @@ Still to settle before the store goes on disk:
 - [x] Default maximum file size: 64 MiB
 - [ ] Whether an empty key is allowed (the in-memory store accepts one)
 - [x] How `Open` takes its options: `Open(dir, *Options)`, where `nil` and zero fields mean the defaults
-- [ ] The rest of the library API: the other error values, and what a store does after `Close` (as built: `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed` and `Keys` still lists the keys; a record that `Get` finds damaged is a plain error message, not an error value)
+- [ ] The rest of the library API: the other error values, and what a store does after `Close` (as built: `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed` and `Keys` still lists the keys; a record that `Get` finds damaged is a plain error message, not an error value; `Merge` on a closed store fails in the same way, and does nothing in a store from `New`)
 - [ ] Whether the in-memory `New()` stays once `Open` exists (it does for now, with its own map of values, so `Put`, `Get`, `Delete` and `Keys` each have two paths)
 
 ## Stage 1: core store (v1)
@@ -65,12 +65,12 @@ Still to build, on disk:
 - [x] `Open` refuses a record with an unknown flag, or a tombstone with a value
 - [ ] Design: a checksum over the record header, so a damaged length in the middle of the file is not taken for a torn tail and cut off
 - [ ] Design: whether a tail of zeros is cut off instead of failing `Open`
-- [ ] Directory lock: a second `Open` on the same directory is refused
+- [ ] Directory lock: a second `Open` on the same directory is refused (it matters more now: `Open` removes temporary files, so a second process that opens the directory while the first one merges takes that merge's files away and makes it fail, and two processes that merge at once are not thought through at all)
 - [ ] `Close` syncs and releases the lock (it syncs and closes the data file; there is no lock yet)
 - [ ] Safe for concurrent readers with one writer (`Get` now opens and closes handles of older files, which needs a lock of its own)
 - [ ] Design: a way to check every record of the store on request. `Open` no longer reads older data files that have a hint file, so a record damaged in place is only found when `Get` reads it, and one that was overwritten or deleted later not at all
 - [ ] Design: whether values that are read often should be kept in memory. `Get` from the file takes 1.6 to 4.5 µs with the file in the operating system's cache, two to two and a half times what the copy from memory took
-- [ ] File access behind a small internal interface, for fault injection in tests
+- [ ] File access behind a small internal interface, for fault injection in tests (`Merge` has a function that it calls between its steps and after its syncs, which only tests set; the interface would replace it, and let a test see the `fsync` calls and make one fail)
 
 Tests:
 
@@ -82,7 +82,7 @@ Tests:
 - [x] Corruption test: a flipped byte in a record that is not the last makes `Open` fail and leaves the file alone
 - [x] `Get` tests: a record changed in the file while the store is open is what `Get` returns; a flipped byte anywhere in a record, another key's record in its place, a truncated file and a removed file each make `Get` fail for that key only
 - [x] Reads from more older files than may stay open find every value and keep to the limit
-- [ ] Kill test: SIGKILL a writing child process, then check every acknowledged key (it should also kill during a rollover and during an `Open` that writes hint files, which no test does)
+- [ ] Kill test: SIGKILL a writing child process, then check every acknowledged key (it should also kill during a rollover and during an `Open` that writes hint files, which no test does; nor during a merge, where the directory is copied between the steps instead, see Stage 4)
 - [x] Format tests: hand-written expected bytes for a record and the file header
 - [x] Fuzzed decoder that never panics (`FuzzOpen` opens files with arbitrary content; run it with `-fuzzminimizetime 1s`, or it spends its time minimizing)
 - [ ] Injected write error leaves the store consistent
@@ -115,13 +115,13 @@ Tests:
 
 - [x] Maximum file size option (`Options.MaxFileSize`, 64 MiB by default)
 - [x] Rollover: when the active file is full, sync it and start the next numbered file
-- [x] A file never passes the limit; a record larger than the limit gets a file of its own
+- [x] A file never passes the limit; a record larger than the limit gets a file of its own (one exception since `Merge`: a merged file goes over the limit rather than take a number above the old file its records come from, which happens only when the limit is smaller than the one the old files were written with)
 - [x] Older files are never written again, and `Open` opens them for reading only
-- [x] `Open` goes through all data files in number order, and ignores files that are neither data files nor their hint files
+- [x] `Open` goes through all data files in number order, and ignores files that are neither data files nor their hint files (it removes left-over temporary files, see Stages 4 and 5)
 - [x] Only the newest file is repaired on open; a torn or damaged older file makes `Open` fail (when `Open` scans it; with a hint file `Open` fails for a file that is shorter than the hint says, and a record that is damaged in place is found by `Get`)
-- [ ] Sync the directory after a data file is created, so the new file survives a power loss (and after a hint file is renamed into place)
+- [ ] Sync the directory after a data file is created, so the new file survives a power loss (and after a hint file is renamed into place; `Merge` syncs the directory, nothing else does yet)
 - [x] Design: notice an older file that was cut exactly on a record boundary. The hint file records the size of its data file, and `Open` fails when the data file is shorter (Stage 5). An older file without a hint file still looks complete: `Open` succeeds and the records after the cut are silently missing
-- [ ] Sync mode option: interval (default, 1 second), always, never
+- [ ] Sync mode option: interval (default, 1 second), always, never (until then a `Put` is only with the operating system; `Merge` therefore syncs the newest data file itself before it drops anything)
 - [ ] Design: how a failed background sync is reported to the caller
 - [ ] Background sync in interval mode, stopped cleanly by `Close`
 - [ ] Explicit `Sync()`
@@ -137,31 +137,53 @@ Tests:
 - [ ] The sync before rollover is checked by a test (needs the file interface for counting sync calls)
 - [ ] Sync calls counted for each sync mode
 - [ ] Benchmarks for put, get and startup time (startup is in: `BenchmarkOpen` reads the files from the operating system's cache, `BenchmarkOpenCold` from the disk; `BenchmarkGet` reads random keys with the files in the cache; put is not)
-- [ ] Benchmarks cap the data they write, since an unsynced write benchmark fills over 100 MB in a second (the startup benchmarks hold about 24 MiB of records at a time, about 30 MB with the hint files)
+- [ ] Benchmarks cap the data they write, since an unsynced write benchmark fills over 100 MB in a second (the startup benchmarks hold about 24 MiB of records at a time, about 30 MB with the hint files; `BenchmarkMerge` holds the old and the new files at once, about 60 MB at the most)
 - [ ] `Get` measured with the data files out of the operating system's cache (only measured from the cache)
-- [ ] Startup and rollover measured with data files of the default 64 MiB (the benchmark store has 4 MiB files, because `scratch/` may hold 40 MB)
+- [ ] Startup and rollover measured with data files of the default 64 MiB (the benchmark store has 4 MiB files, because `scratch/` may hold 40 MB; the same goes for `Merge`)
 - [ ] A repeatable way to take benchmark numbers on this machine, which is shared: runs made while it is busy take two to four times as long. So far by hand, keeping only runs that start with 80% to 90% of the CPU idle
 
 ## Stage 4: compaction (after v1)
 
 Reclaims the space used by overwritten and deleted records.
 
-- [ ] Design: how the compacted file is numbered, and how a crash in the middle is recovered
-- [ ] Design: manual only, or also triggered automatically
-- [ ] `Compact()` rewrites all immutable files into live records only
-- [ ] Tombstones and overwritten records are dropped
-- [ ] Old files are removed only after the compacted file is synced
-- [ ] The read handles of removed files are closed, and their hint files removed with them
-- [ ] Reads and writes keep working during compaction
-- [ ] `Open` recovers from a compaction that was interrupted
-- [ ] Shell command `compact`
+- [x] Design: how the merged files are numbered: from `000001`, reusing the numbers of the old files, and never above the number of an old file that one of their records comes from
+- [x] Design: a program that dies in the middle needs no recovery: the files are replaced in an order that leaves a whole store after every step, and `Open` reads whatever mix of merged and old files is there
+- [x] A power loss in the middle leaves a whole store too: the directory is synced before the first step and after every step that a later one relies on, and the newest data file is synced before anything is dropped
+- [ ] A sync of the directory that fails in the middle of a merge is tested (it returns the error; needs the file interface)
+- [ ] Design: manual only, or also triggered automatically (manual only so far)
+- [x] `Merge()` rewrites all immutable files into live records only (planned as `Compact()`)
+- [x] Tombstones and overwritten records are dropped
+- [x] Old files are removed only after the merged files are synced (the order is in the code; no test counts the syncs, which needs the file interface)
+- [x] The read handles of removed files are closed, and their hint files removed with them
+- [x] A `Merge` that fails changes nothing if it fails while reading or writing, and loses nothing if it fails while the files are replaced
+- [ ] Reads and writes keep working during compaction (the store is not safe for concurrent use, and `Merge` runs from start to end)
+- [x] `Open` cleans up after a compaction that was interrupted: it removes the `.data.tmp` and `.hint.tmp` files that are left, once the store is open
+- [ ] Design: skip a merge that would drop nothing, or little. Every `Merge` copies every current record of the older files
+- [ ] Design: what to do about a current record that is damaged. `Merge` fails on it every time, until the key is put again or deleted
+- [ ] Design: the memory a merge takes. It holds a list of every key in the older files with its location, 40 bytes for each key, until it is done
+- [ ] Design: read the records that are kept faster than one `ReadAt` each. With 128-byte values a merge of 24 MiB takes about 0.3 s, three times what it takes with 4,096-byte values; not profiled
+- [ ] Design: fewer syncs of the directory in a merge, if they matter: 2, plus up to 2 for each merged file and 1 for each old file that is left over. Each one is there because a later step relies on an earlier one
+- [ ] The directory is synced after `Open` removes left-over temporary files (not synced: after a power loss they can be back, and the next `Open` removes them again)
+- [ ] `Merge` on a system where a directory cannot be opened and synced, such as Windows: it would fail at its first sync. Only Linux was run, and macOS vetted
+- [ ] Shell command `compact` (or `merge`, as the library has it)
 
 Tests:
 
-- [ ] Compaction added to the model test as a random operation
-- [ ] A deleted key does not come back after compaction and reopen
-- [ ] Kill during compaction, then reopen with no data lost
-- [ ] Disk usage shrinks after overwrites and deletes are compacted
+- [x] Compaction added to the model test as a random operation (`TestAgainstMapWithMerges`: over 100 merges, mixed with reopens, the files checked after each)
+- [x] A deleted key does not come back after compaction and reopen
+- [x] A deleted key does not come back when a merge stops half-way: the value and its tombstone in files that are replaced, removed, one of each, the same file, the newest file, deleted twice, and with the value twice after an earlier merge that died (`TestMergeThatStopsDoesNotBringBackDeletedKeys`, 93 directories)
+- [ ] Kill during compaction, then reopen with no data lost (no process is killed; the test of every step below copies the directory instead)
+- [x] Disk usage shrinks after overwrites and deletes are compacted
+- [x] Merged files against records written by hand; the limit larger and smaller than when the files were written; empty, binary and 200 KB records
+- [x] A damaged or missing record that is kept makes `Merge` fail and leaves the directory alone; a damaged record that is dropped does not
+- [x] A `Merge` stopped while it replaces the files (a directory in the place of a hint file it has to remove) leaves a store that reads, writes, reopens and merges
+- [x] The directory copied after every step of a merge and opened, as a program that died there would leave it, and with the changes since the last sync of the directory left out in every combination, as a power loss could leave it (`TestMergeLeavesAWholeStoreAtEveryStep`: 264 directories from eight merges; each must hold every key, merge again, take a write and reopen; where more than four changes are not synced yet, a sample of the combinations)
+- [ ] The `fsync` calls of a merge seen by a test (the test above goes by what `Merge` reports between its steps; needs the file interface)
+- [ ] A power loss with more than four changes not yet synced tried in every combination (a sample is tried: all, the last alone, all but the first, and two random picks; only the removal of the left-over hint files gets there)
+- [ ] The time the merge tests take: the package's tests went from about 8 s to about 25 s, 34 s with the race detector, of which the two tests that stop a merge at every step take about 12 s, most of it in syncs
+- [x] A merge that dies while it still writes the merged files: the temporary file it was writing cut at every length, with the ones before it whole; `Open` must leave the directory as it was before the merge (`TestOpenAfterAMergeThatDiedWhileWriting`, 80 directories)
+- [x] `Open` removes left-over temporary files of any number and leaves directories and near-miss names alone; an `Open` that fails removes nothing (`TestOpenRemovesLeftoverTemporaryFiles`)
+- [x] Benchmark of `Merge` (`BenchmarkMerge`, with the older files in the operating system's cache and nothing to drop; not with dead records, and not from the disk)
 
 ## Stage 5: hint files (after v1)
 
@@ -170,17 +192,17 @@ Faster startup. No change to the data file format.
 - [ ] First try the cheaper step: verify checksums only in the newest file, read just record headers in older files (not tried: the hint files came first, and it would now only help a data file that has no hint file)
 - [x] Design: hint file layout: an entry for every record with a tombstone flag, and a trailer with the size and the record count of the data file and a checksum of the whole hint (see the record-boundary item in Stage 3)
 - [x] Hint written when a file is closed at rollover, by scanning the closed file, after the next data file is created
-- [ ] Hint written for the file that compaction produces
+- [x] Hint written for the file that compaction produces, as the file is written
 - [x] Hint written to a temporary name, checksummed, synced, then renamed into place
 - [x] A hint that cannot be written does not fail the `Put` or `Delete` that closed the file, and leaves no partial file
-- [ ] Design: how a hint that could not be written is reported
+- [ ] Design: how a hint that could not be written is reported (the same question for a left-over temporary file that `Open` cannot remove, and for a merged file whose hint file could not be put in place)
 - [ ] Design: write the hint in the background, if the pause at rollover matters (10 to 38 ms for a 24 MiB data file, so perhaps 30 to 100 ms for one of 64 MiB), or collect its entries while the data file fills instead of reading the file again
 - [x] `Open` loads the index from hints where they exist, for every data file but the newest
 - [x] `Open` checks the size of the data file against the size in its hint: a shorter data file makes `Open` fail, a longer one is scanned
 - [x] A missing or corrupt hint falls back to scanning the data file
 - [x] `Open` writes a hint for an older data file that it had to scan, during the scan, and puts it in place once the store is open
 - [x] An `Open` that fails leaves no new hint file and no part of one
-- [ ] `Open` removes a `.hint.tmp` file left by a crash (it replaces the one of a data file that it writes a hint for; others stay)
+- [x] `Open` removes a `.hint.tmp` file left by a crash, and a `.data.tmp` file left by a merge
 - [ ] Design: build the index faster. With hint files and small values nearly all of `Open` is filling the map, and almost half of `Open` is the map growing; the entry counts in the hint files could size it at the start, but they include overwritten and deleted records
 - [ ] Design: whether a hint file should say more about its data file than its size. A hint file that is whole but belongs to another data file of the same size is trusted: it can hide keys or list keys that are not there, though `Get` then fails rather than return another key's value
 - [ ] Design: read a large hint file in pieces. It is read whole into memory, which for a 64 MiB data file of small records is tens of megabytes for a moment

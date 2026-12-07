@@ -2,6 +2,7 @@ package minikv
 
 import (
 	"bytes"
+	"cmp"
 	"slices"
 )
 
@@ -52,6 +53,46 @@ func (ix *index) put(key []byte, l location) {
 // remove takes key out of the index. A key that is not there is left so.
 func (ix *index) remove(key []byte) {
 	delete(ix.locations, string(key))
+}
+
+// indexEntry is a key with the location of its record.
+type indexEntry struct {
+	key string
+	at  location
+}
+
+// before returns every key whose record is in a data file with a number
+// below file, in the order of those records in the files.
+func (ix *index) before(file int) []indexEntry {
+	// Counted first: a list that grows as it fills is copied many times
+	// over, and this one can be as large as the index.
+	n := 0
+	for _, l := range ix.locations {
+		if l.file < file {
+			n++
+		}
+	}
+	entries := make([]indexEntry, 0, n)
+	for key, l := range ix.locations {
+		if l.file < file {
+			entries = append(entries, indexEntry{key: key, at: l})
+		}
+	}
+	slices.SortFunc(entries, func(a, b indexEntry) int {
+		if c := cmp.Compare(a.at.file, b.at.file); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.at.offset, b.at.offset)
+	})
+	return entries
+}
+
+// set makes the location in each of entries the location of the record of
+// its key.
+func (ix *index) set(entries []indexEntry) {
+	for _, entry := range entries {
+		ix.locations[entry.key] = entry.at
+	}
 }
 
 // keys returns a copy of every key, sorted in byte order.

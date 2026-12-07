@@ -42,21 +42,47 @@ func parseDataFileName(name string) (number int, ok bool) {
 	return number, true
 }
 
-// listDataFiles returns the numbers of the data files in dir, lowest first.
-// Anything else in the directory is ignored.
-func listDataFiles(dir string) ([]int, error) {
+// isTempFileName reports whether name is one that the store writes a data
+// file or a hint file under until it is complete, such as 000001.data.tmp
+// or 000001.hint.tmp.
+func isTempFileName(name string) bool {
+	for _, suffix := range []string{mergeTempSuffix, hintTempSuffix} {
+		if digits, ok := strings.CutSuffix(name, suffix); ok {
+			_, ok := parseDataFileName(digits + dataFileSuffix)
+			return ok
+		}
+	}
+	return false
+}
+
+// listDataFiles returns the numbers of the data files in dir, lowest first,
+// and the names of the files in it that have a temporary name: what a run
+// that did not get to finish a hint file or a merge left behind. Anything
+// else in the directory is ignored.
+func listDataFiles(dir string) (numbers []int, leftovers []string, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("minikv: %w", err)
+		return nil, nil, fmt.Errorf("minikv: %w", err)
 	}
-	var numbers []int
 	for _, entry := range entries {
 		if number, ok := parseDataFileName(entry.Name()); ok {
 			numbers = append(numbers, number)
+		} else if entry.Type().IsRegular() && isTempFileName(entry.Name()) {
+			leftovers = append(leftovers, entry.Name())
 		}
 	}
 	slices.Sort(numbers)
-	return numbers, nil
+	return numbers, leftovers, nil
+}
+
+// removeLeftovers removes the files with the given names from dir. They
+// are files under temporary names that an earlier run left behind, which
+// nothing reads. One that cannot be removed stays: the store works the same
+// with it there.
+func removeLeftovers(dir string, leftovers []string) {
+	for _, name := range leftovers {
+		os.Remove(filepath.Join(dir, name))
+	}
 }
 
 // dataFile is the newest data file of a store, open for appending and for

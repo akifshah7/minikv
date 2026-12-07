@@ -207,3 +207,47 @@ func removeHintFiles(b *testing.B, dir string) {
 		}
 	}
 }
+
+// BenchmarkMerge measures Merge on the store that BenchmarkOpen opens, for
+// the same three value sizes. Every record is current, so a merge drops
+// nothing: it copies the six older data files, about 24 MiB, and the next
+// merge finds the same to do. The files it reads are in the operating
+// system's cache.
+//
+// While a merge runs, the directory holds the old files and the new ones,
+// about 60 MB at the most.
+func BenchmarkMerge(b *testing.B) {
+	for _, valueSize := range []int{128, 1024, 4096} {
+		b.Run(fmt.Sprintf("value=%d", valueSize), func(b *testing.B) {
+			dir := b.TempDir()
+			records, files, _ := fillBenchStore(b, dir, valueSize)
+			db, err := minikv.Open(dir, &minikv.Options{MaxFileSize: benchOpenMaxFileSize})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			data, err := filepath.Glob(filepath.Join(dir, "*.data"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			var merged int64 // the size of every data file but the newest
+			for _, path := range data[:len(data)-1] {
+				info, err := os.Stat(path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				merged += info.Size()
+			}
+
+			b.SetBytes(merged)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := db.Merge(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(records), "records")
+			b.ReportMetric(float64(files), "files")
+		})
+	}
+}

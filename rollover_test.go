@@ -398,7 +398,9 @@ func TestOpenIgnoresFilesThatAreNotDataFiles(t *testing.T) {
 	mustClose(t, db)
 
 	strays := []string{
-		"notes.txt", "000007.hint", "000001.hint.bak", "000002.data.bak", "000003.data.tmp", ".data",
+		"notes.txt", "000007.hint", "000001.hint.bak", "000002.data.bak", ".data",
+		// Not quite the temporary names that Open removes.
+		"000003.tmp", "3.data.tmp", "000003.data.tmp.bak", "000003.hint.tmp2", "000000.hint.tmp", ".data.tmp",
 		"3.data", "0000003.data", "000000.data", "-00001.data", "+00003.data", "00003a.data", "000003.DATA",
 	}
 	for _, name := range strays {

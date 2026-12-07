@@ -1,5 +1,230 @@
 # Changelog
 
+## 2026-12-07: end of the day, after merge
+
+A third session on the same day as the entries below. The store got compaction, in the five steps recorded below this entry: `Merge` itself, a test that stops it at every step, syncs that make it safe against a power loss, `Open` removing the temporary files of a merge that died, and a test that a deleted key stays deleted when a merge stops half-way. This entry closes the session; it adds no code.
+
+### State at the end of the day
+
+- `Merge()` rewrites every data file but the newest into files that hold one record for each key whose current value is in them. Overwritten records, records of deleted keys and tombstones go. The merged files are numbered from `000001`, each has its hint file, and the newest file keeps its number.
+- It is called by hand. Nothing starts it, the shell has no command for it, and it runs from start to end before it returns: the store is still not safe for concurrent use.
+- A merge that fails while it reads or writes changes nothing. One that stops later, because of an error, because the program dies or because the power fails, leaves a mix of merged and old files that opens as the same store, with no recovery step. `Merge` syncs the newest data file before it drops anything, and the directory before and between the steps that rely on each other.
+- `Open` removes the `.data.tmp` and `.hint.tmp` files that an earlier run left, once the store is open.
+- A merge of the benchmark store (about 24 MiB in six older files, nothing to drop, files in the operating system's cache) takes about 0.3 s with 128-byte values and about 0.1 s with 4,096-byte values.
+- Still missing from v1, as before: the directory lock, the sync modes, safety for concurrent use, and stopping after a write that fails part-way. Range scans are not started.
+- Nothing from this session is committed.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 133 tests. Two more runs without the race detector pass too. Nothing failed, so nothing needed fixing.
+- `go vet ./...` (also for macOS) and `gofmt -l .` are clean, and `cmd/minikv` builds.
+- `FuzzOpen` ran 53,500 inputs in 20 seconds and `FuzzOpenHint` 4,100 in 20 seconds, without a failure. `Open` changed today, in that it removes left-over temporary files.
+- Every benchmark ran once, `BenchmarkMerge` included.
+- `scratch/` and `bin/` are gone again.
+
+### Found
+
+Things that came up during the session and are not dealt with. All are items in `FEATURES.md` now.
+
+- **No test sees an `fsync`.** The tests of a power loss go by what `Merge` reports between its steps, and no test makes a sync fail in the middle. Both need the file interface that has been planned since the first day. `Merge` has a function of its own for tests in the meantime.
+- **No power is cut and no process is killed.** The directory is copied between the steps instead. Where more than four changes are not synced yet, a sample of what a power loss could leave is tried.
+- **The directory lock matters more.** `Open` now removes temporary files, so a second process that opens the directory during a merge of the first takes that merge's files away and makes it fail.
+- **The rest of the store still does not sync the directory**, after a rollover or after a hint file is renamed, and there are no sync modes: a `Put` is only with the operating system. `Merge` works around both for itself.
+- **A current record that is damaged stops every merge**, until its key is put again or deleted.
+- **Every merge copies everything that is current in the older files**, also when it drops nothing, and holds 40 bytes for each of their keys while it runs.
+- **A merged file can be over the size limit**, when the limit is smaller than the one the old files were written with.
+- **`Merge` was only measured from the cache, with nothing to drop and 4 MiB files**, and its one read for each record was not profiled.
+- **Syncing a directory by opening it does not work on Windows**, where `Merge` would fail. Only Linux was run.
+- **A temporary file that `Open` cannot remove is silent**, like a hint file that cannot be written.
+- **The tests take three times as long**: about 25 s, 34 s with the race detector, up from about 8 s. Most of the difference is the two tests that stop a merge at every step, which open over 350 directories and sync in each.
+
+### Changed
+
+- `FEATURES.md`: the items for the points under Found, in Stages 0, 1, 3, 4 and 5; what is done in Stage 4 was ticked off in the entries below as it was built.
+
+## 2026-12-07: a deleted key when a merge stops half-way
+
+Later the same day as the entry below. `Merge` drops the tombstones, so the question was whether a key that was deleted can come back if a merge stops when the tombstone is gone and an old file with the value is still there. It cannot: no directory that a merge can leave is in that state. Nothing in `Merge` changed; this entry adds the test that looks at exactly that.
+
+### Added
+
+- **`TestMergeThatStopsDoesNotBringBackDeletedKeys`** (`merge_test.go`). Seven stores in which the key `d1` was put and deleted, each checked record by record before the merge so that the value and the tombstone are where the test means them to be: both in files that merged files replace; the value in a file that is replaced and the tombstone in one that is removed; both in files that are removed; both in one file; the tombstone in the newest file, where it stays; put and deleted twice, with the first value in a file of an earlier merge; and the value in two files, a merged one and the old one it was copied from, as a merge that died leaves it, deleted after that. Each store is merged once and stopped at every step, as a program that dies and as a power loss, 93 directories in all.
+- In every one of them the test reads the data files with its own parser and requires that the last record of `d1`, if there is one, is a tombstone, then opens the directory and requires that `d1` is not found, that every other key has its value, and that the store merges, takes a write and reopens.
+- It also counts, for each store, the directories that still hold a put and a tombstone and the ones that hold neither, and requires both kinds, so that the merge is known to have been stopped before and after the tombstone went. None holds a put without a tombstone after it.
+- Putting the merged files in place highest number first, removing the left-over old files highest first, and leaving out the sync after each of those removals each make it fail with the key back.
+
+### Decided
+
+- Nothing new. Why it holds is now written down in `DESIGN.md` under Merge: a tombstone is in the same file as the value it deletes or in one with a higher number, old files go lowest number first, and merged files never hold a deleted key.
+
+### Changed
+
+- `merge_test.go`: the function that stops a merge at every step takes the check to run on each directory, so that this test can read the records before it opens the store.
+- `FEATURES.md` and `DESIGN.md` updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 133 tests. `go vet ./...` and `gofmt -l .` are clean.
+
+## 2026-12-07: `Open` removes left-over temporary files
+
+Later the same day as the entry below. A merge that dies while it is still writing the merged files has changed nothing in the store, but it leaves its temporary files behind, and `Open` only ignored them. Now it removes them.
+
+### Added
+
+- **`Open` removes the temporary files that an earlier run left** (`db.go`, `datafile.go`): regular files called `000012.data.tmp` or `000012.hint.tmp`, with any number. A merge that died leaves both kinds; a rollover or an `Open` that died while it wrote a hint file leaves the second.
+- **Tests** (`merge_test.go`). `TestOpenRemovesLeftoverTemporaryFiles`: seven left-over files, empty, short and as long as a data file, with the numbers of older files, of the newest file and of no file. All go, on the first `Open` that succeeds; the data files and hint files are untouched; a directory with such a name and six names that are not quite right stay; an `Open` that fails removes nothing; a directory that holds nothing but such a file opens as an empty store. `TestOpenAfterAMergeThatDiedWhileWriting`: the temporary files of a merge in a store of four data files, with the data file that was being written cut at every length, its hint file cut in proportion, and the files before it whole. Each of the 80 directories opens with the right value for every key and is afterwards byte for byte what it was before the merge; every tenth is merged again. `TestMergeLeavesAWholeStoreAtEveryStep` now also requires that `Open` leaves no temporary file in any of its 264 directories, and that the merge after it leaves a clean directory also where the limit had changed.
+- Each of these makes a test fail: not removing the files, removing them at the start of `Open`, removing them before `Open` has put its own new hint files in place, removing directories, and taking any name that ends in `.tmp` or any number of digits for a temporary name.
+
+### Decided
+
+- **At the end of `Open`, and only if it succeeds.** A failed `Open` still changes nothing in the directory. The names are taken from the listing that `Open` starts with, so a store without such files is opened without one more look at the directory.
+- **After `Open` has put its own new hint files in place.** They are written under the same temporary names, and one of them may reuse the name of a left-over file.
+- **Whatever the number.** No run that is still going can own such a file, since one process uses a store at a time. There is no lock yet that enforces that: a second process that opened the directory in the middle of a merge of the first would remove the temporary files of that merge, which makes that merge fail with an error when it comes to rename them; the data files are not touched.
+- **Only regular files with exactly these names.** `000012.data.tmp.bak`, `12.data.tmp` and a directory called `000012.hint.tmp` are left alone, like anything else that is not the store's.
+- **A file that cannot be removed stays** and does not fail `Open`. Nothing reports it.
+
+### Changed
+
+- `rollover_test.go`: the test that `Open` ignores other files had `000003.data.tmp` among them. It now has six names that are close to a temporary name instead.
+- `merge_test.go`: the test that `Merge` replaces left-over temporary files no longer reopens the store in between, which would remove them first.
+- `FEATURES.md` (Stages 3, 4 and 5) and `DESIGN.md` (Opening with hint files, Merge) updated to match.
+- In the entries below, "`Open` does not remove the temporary files of a merge that died", "A `.hint.tmp` file left by a crash is only replaced when its data file gets a new hint" and "`Open` still writes nothing" for a store with good hint files no longer hold where such files are left over.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 132 tests. `go vet ./...` and `gofmt -l .` are clean.
+
+### Left for later
+
+- **The directory is not synced after the files are removed.** After a power loss they can be back, and the next `Open` removes them again.
+- **A temporary file that cannot be removed is silent**, like a hint file that cannot be written.
+
+## 2026-12-07: a merge that loses power at any step
+
+Later the same day as the entry below. A power loss is not a program that dies: a rename or a remove is only sure to be on disk once the directory has been synced, and `Merge` did not sync it. Of the steps of the entry below, a later one could then be on disk without an earlier one, which loses records. `Merge` now syncs where the order matters. Looking at what a power loss can undo also turned up a second way to lose a value, outside the replacement.
+
+### Fixed
+
+- **Renames and removes that reach the disk out of order** (`merge.go`). `Merge` syncs the directory before its first change, after it removes the old hint file of a number, after it renames a merged data file into place, after it has removed the hint files of the old files that are left over, and after it removes each of those data files. At every moment, the changes that are not synced yet are ones that may be on disk in any combination.
+- **A value lost because the newest data file was not synced.** `Merge` drops a record in an older file when the newest file holds a later record of the key. That later record was only with the operating system: there are no sync modes yet. After a merge, a power loss could take it, and the key had neither its new value nor its old one, where without the merge it would have kept the old one. `Merge` now syncs the newest data file before it does anything else.
+
+### Changed
+
+- **The hint files of the old files that are left over are removed all at once**, before the first of those data files, and no longer one before each data file. That takes one sync of the directory for all of them.
+- A merge now makes 2 syncs of the directory, plus up to 2 for each merged file and 1 for each old file that is left over, and 1 of the newest data file.
+- `merge_test.go`: `TestMergeLeavesAWholeStoreAtEveryStep` now also covers a power loss. `Merge` tells the test about its syncs as well as its changes. The test keeps the directory as it was at the last sync and the changes since, and after every change it opens every directory that is the synced one with some of those changes. Where more than four changes are not synced, which only the removal of the left-over hint files reaches, it opens the directory with all of them, with the last alone, with all but the first, and with two random picks. It fails at once if a change comes before the newest data file and the directory were synced. 264 directories from eight merges, 136 of them ones that only a power loss can leave; the store of random puts and deletes is now merged three times, and the one-record files are 14.
+- Each of these makes the test fail: taking out the sync of the newest data file, or moving it behind the replacement, and taking out any one of the five syncs of the directory.
+- `FEATURES.md`, `DESIGN.md` (Merge) and `README.md` updated to match.
+
+### Measured
+
+`BenchmarkMerge` as in the entry before the one below, three runs of five merges each, this time with 87% of the CPU idle. The earlier numbers were taken on a busier machine, so the difference is only roughly the cost of the syncs: 14 of the directory and 1 of the newest file for this store.
+
+| Values | One merge, before | Now |
+|---|---|---|
+| 128 bytes | 280 to 310 ms | 326 to 346 ms |
+| 1,024 bytes | 110 to 130 ms | 130 to 157 ms |
+| 4,096 bytes | 90 to 100 ms | 119 to 129 ms |
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 130 tests. `go vet ./...` and `gofmt -l .` are clean.
+- In the entry below, "A power loss in the middle of a merge" under Left for later no longer holds.
+
+### Left for later
+
+- **No test sees an `fsync`.** The test goes by what `Merge` reports between its steps, which it reports right after the sync returned without an error. Counting the calls themselves needs the file interface, and so does a sync that fails in the middle.
+- **No power is cut**, and the test assumes what POSIX promises: a file that was synced has its content, a directory that was synced has its names, and a rename is whole or not there. A disk or a filesystem that does less is not covered.
+- **The rest of the store still does not sync the directory**: after a rollover, a power loss can take the new data file, and the same for a hint file. `Merge` syncs the directory before it starts, so that does not reach into a merge.
+- **With more than four changes not synced, the test opens a sample** of the directories that a power loss could leave.
+
+## 2026-12-07: a merge that dies at any step
+
+Later the same day as the entry below. The question was whether a store opens with the right value for every key if the program dies while `Merge` puts the merged files in the place of the old ones. It does, at every step that the new test stops at. `Merge` itself did not have to change.
+
+### Added
+
+- **A function that `Merge` calls after every change to the files** (`merge.go`, `db.go`), once the merged files are written: after removing an old hint file, putting a merged data file in place, putting its hint file in place, and removing an old data file. Only tests set it, through `export_test.go`.
+- **`TestMergeLeavesAWholeStoreAtEveryStep`** (`merge_test.go`). At every such step it copies the directory, which is what a program that died there would leave, and opens the copy. The copy must hold exactly the keys and values of the store, `Open` must leave its data files alone and give every older one its hint file, and the store must then merge, take a put and a delete, and reopen. Where the limit has not changed, that merge must leave nothing of the one that died. Nine merges, 187 steps: files of two records with overwrites and deletes; a second merge over merged files and a gap in the numbers; older files with nothing current; 20 older files of one record each merged into one; one old file far over a smaller limit; and four merges of a store of random puts and deletes.
+- Each of these makes it fail: putting the merged files in place highest number first, removing the left-over old files highest first or before the merged files are in place, dropping the rule about numbers, replacing a data file before its old hint file is removed, and putting the new hint file in place before its data file.
+
+### Decided
+
+- **No recovery step.** A merge that died leaves a mix of merged and old files, and `Open` reads it like any other directory. Nothing marks a merge as under way.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 130 tests. `go vet ./...` and `gofmt -l .` are clean.
+- In the entry below, "A crash in the middle of a merge. Not designed for and not tested" and "No test ... opens the directory as it is between two steps" no longer hold.
+
+### Left for later
+
+- **A power loss in the middle of a merge.** The directory is not synced, so the renames and removes need not reach the disk in the order they were made in. The test copies the directory as the running system sees it.
+- **No process is killed.** The test stops between the steps, not inside one; each step is a single rename or remove.
+- **A merge that dies while it writes the merged files** leaves only temporary files. That `Open` ignores them is tested with a whole one and with one of other bytes, not with one cut at every length.
+- **`Open` does not remove the temporary files** of a merge that died. The next `Merge` replaces the ones with the numbers it uses.
+
+## 2026-12-07: `Merge` rewrites the older data files
+
+A third session on the same day as the entries below, and the first step of Stage 4. The store can now give back the space of overwritten and deleted records. A crash in the middle of a merge was left out on purpose and is not handled.
+
+### Added
+
+- **`Merge()`** (`merge.go`). It rewrites every data file but the newest into data files that hold one record for each key whose current value is in those files, and nothing else: no replaced records, no records of deleted keys, no tombstones. The store holds the same before and after, and the newest file is not touched. In a store with one data file and in a store from `New` it does nothing; on a closed store it fails with an error that wraps `os.ErrClosed`.
+- **A hint file for every merged file**, written as the merged file is written.
+- **`BenchmarkMerge`** (`bench_test.go`): a merge of the store that `BenchmarkOpen` opens, with nothing to drop.
+- **Tests** (`merge_test.go`, `readers_test.go`). The merged files against records written by hand, through two merges with writes and a reopen in between, and the next `Open` reads them from their hint files without writing anything. A key deleted in an older file and one deleted in the newest file stay deleted after the merge, after a reopen, and after the next merge has dropped the tombstone. Older files that hold nothing current all go. A store with one file, a store in memory and a closed store. The data files shrink to less than an eighth after 800 puts of 40 keys and 20 deletes. Empty, binary and 200 KB records. A limit larger and a limit smaller than the one the files were written with. A current record with a damaged byte at each of its 17 positions, and a data file that is gone, make `Merge` fail, name the file, and leave the directory as it was; a damaged record that is not current does not stop it. Left-over temporary files are replaced. A hint file that cannot be written is skipped, and the old one does not stay. A merge that is stopped after the first file is in place leaves a store that reads, writes, reopens and merges. The older files that were open for reading are closed. `TestAgainstMapWithMerges` runs the model test with 127 merges mixed with reopens and checks the files after each. Taking out any of these makes a test fail: closing the read handles, the rule about numbers, removing the old hint file, removing the old data files, updating the index, checking the records that are copied, removing the temporary files after a failure, and replacing the files lowest number first. Taking out the sync of the merged files does not.
+
+### Decided
+
+- **Called `Merge`, not `Compact`** as `FEATURES.md` had it, and run by hand only.
+- **The index says what is kept.** A record in an older file is current exactly when the index points at it. `Merge` reads those records only, each with one `ReadAt` and the checks of `Get`, and does not scan the files.
+- **All older files at once**, as planned, so every tombstone in them can go.
+- **The merged files are numbered from `000001`** and reuse the numbers of the old files. They have to sort before the newest file, and the numbers below it are normally all taken. The newest file keeps its number.
+- **A merged file never gets a number above that of an old file that one of its records comes from.** It takes records past the size limit instead. That only happens when the limit is smaller than it was when the old files were written, and it means the numbers below the newest file cannot run out.
+- **Written under temporary names first, then put in place one file at a time, lowest number first.** With the rule above, the files in the directory hold the whole store after every step, and the index follows file by file.
+- **A failed `Merge` loses nothing.** While it reads and writes, nothing has changed, and the temporary files are removed. While it replaces the files, what is left is a correct store of merged and old files.
+- **A damaged record that is current makes `Merge` fail**, every time, until the key is put again or deleted. A damaged record that is not current is dropped without being read.
+- **The old hint file is removed before its data file is replaced**, and the new one is put in place after, so a hint file is never beside a data file it does not describe. A hint file that cannot be written does not fail the merge.
+- **Every merge copies everything that is current in the older files**, also when there is nothing to drop.
+
+### Measured
+
+`BenchmarkMerge`: the six older files of the benchmark store, about 24 MiB in which every record is current, read from the operating system's cache. Same machine, which was busy: 35% to 60% of the CPU idle, below the 80% that the other entries waited for, so these are rough. Four runs of five merges each.
+
+| Values | Records copied | One merge |
+|---|---|---|
+| 128 bytes | 160,290 | 280 to 310 ms |
+| 1,024 bytes | 23,898 | 110 to 130 ms |
+| 4,096 bytes | 6,096 | 90 to 100 ms |
+
+- That includes writing and syncing six data files and six hint files.
+- With small values the time goes with the number of records, which fits one `ReadAt` for each. That was not profiled.
+- Not measured: a merge that drops records, files read from the disk, and files of the default 64 MiB.
+
+### Changed
+
+- `db.go`: reading and checking a record is a function of its own, which `Get` and `Merge` share; closing the read handles likewise, for `Close` and `Merge`.
+- `index.go`: the index can list the keys whose records are below a file number, in file order, and take new locations for a list of keys.
+- `FEATURES.md` (Stages 4 and 5), `DESIGN.md` (a new section, Merge) and `README.md` updated to match.
+- In the entries below, "Compaction and range scans are not started" and "Hint files for what compaction writes" no longer hold, and a damaged record that was overwritten or deleted is not found by compaction either: it is dropped unread.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 129 tests. `go vet ./...` and `gofmt -l .` are clean, and `cmd/minikv` builds.
+- The fuzzers were not run beyond their saved inputs, which `go test` runs.
+- Nothing from this session is committed.
+
+### Left for later
+
+- **A crash in the middle of a merge.** Not designed for and not tested. No test kills a merge or opens the directory as it is between two steps, the directory is not synced, and `Open` leaves a `.data.tmp` file where it is.
+- **Reads and writes during a merge.** `Merge` runs from start to end before it returns.
+- **What starts a merge**, and whether one that would gain nothing is skipped.
+- **A shell command.**
+- **No test checks that the merged files are synced before the old ones go.** That needs the file interface.
+- **Memory.** `Merge` holds a list of the keys in the older files, 40 bytes each, for as long as it runs.
+
 ## 2026-12-07: end of the day, after the index and the hint files
 
 A second session on the same day as the entries below. The store stopped keeping values in memory and learned to start from hint files, in the five steps recorded below this entry: a startup benchmark, the index with `Get` reading from the file, hint files written at rollover, `Open` reading them, and `Open` writing the ones it had to do without. This entry closes the session; it adds no code.
