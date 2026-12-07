@@ -1,6 +1,6 @@
 # minikv features
 
-Everything planned, in the order it gets built. Nothing is built yet. The reasons behind each item are in [DESIGN.md](DESIGN.md).
+Everything planned, in the order it gets built. As of 2026-12-07 the store works in memory only, with a shell on top of it; nothing is written to disk yet. The reasons behind each item are in [DESIGN.md](DESIGN.md).
 
 Stages 1 to 3 are v1. Stages 4 to 6 come after it.
 
@@ -17,17 +17,34 @@ Settled and written down in DESIGN.md:
 - [x] Shell behaviour
 - [x] Testing plan, with the map model test as the main test
 - [x] Compaction, hint files and range scans planned as stages after v1
+- [x] Keys and values are `[]byte`
+- [x] `Get` returns the error `ErrNotFound` for a missing key
+- [x] Deleting a missing key is not an error
+- [x] The store can list its keys, in byte order
 
-Still to settle before coding:
+Still to settle before the store goes on disk:
 
 - [ ] Record layout: field sizes, byte order, checksum algorithm and what it covers
 - [ ] File header layout: magic number and version byte
 - [ ] Maximum key and value sizes, and the default maximum file size
-- [ ] Library API in detail: signatures, error values such as key-not-found, `[]byte` or `string` keys
+- [ ] Whether an empty key is allowed (the in-memory store accepts one)
+- [ ] The rest of the library API: the `Open` signature and its options, and the other error values
+- [ ] Whether the in-memory `New()` stays once `Open` exists
 
 ## Stage 1: core store (v1)
 
 A working store in a single data file.
+
+Built first in memory, with no files:
+
+- [x] `New()` returns an empty store that lives in memory only
+- [x] `Put` stores a value under a key, replacing any value already there
+- [x] `Get` returns the value, or `ErrNotFound` for a missing key
+- [x] `Delete` removes a key; deleting a missing key is not an error
+- [x] `Keys` lists every key in byte order
+- [x] The store keeps its own copies, so callers can reuse the slices they pass in and get back
+
+Still to build, on disk:
 
 - [ ] Data file named by number (`000001.data`) with a magic number and version header
 - [ ] `Open` rejects a wrong magic number or unknown version with a clear error
@@ -36,6 +53,7 @@ A working store in a single data file.
 - [ ] `Get` reads the value with one `ReadAt`
 - [ ] `Delete` appends a tombstone
 - [ ] In-memory index of key → (file, offset, size), behind a small internal type
+- [ ] `Keys` reads the keys from the index
 - [ ] `Open` rebuilds the index by scanning the data file
 - [ ] A torn record at the tail is truncated on open
 - [ ] A bad checksum anywhere else makes `Open` fail, naming the file and offset
@@ -46,7 +64,9 @@ A working store in a single data file.
 
 Tests:
 
-- [ ] Model test against a `map`, with random put, get, delete and reopen
+- [x] In-memory tests for put, get, delete and key listing
+- [x] In-memory model test against a `map`, with random put, get, delete and key listing
+- [ ] The model test also closes and reopens the store at random
 - [ ] Torn-write test: truncate at every byte length and reopen
 - [ ] Kill test: SIGKILL a writing child process, then check every acknowledged key
 - [ ] Format tests: hand-written expected bytes for a record and the file header
@@ -56,17 +76,23 @@ Tests:
 
 ## Stage 2: shell (v1)
 
-- [ ] `minikv -dir <path>` opens the store and starts the shell
-- [ ] Commands: `put <key> <value>`, `get <key>`, `delete <key>`, `help`, `exit`
-- [ ] For `put`, the value is the rest of the line
-- [ ] Prompt shown only when stdin is a terminal
-- [ ] Piped input works: `echo "put a 1" | minikv -dir data`
-- [ ] Ctrl-D and Ctrl-C close the store cleanly
-- [ ] Clear messages for an unknown command, missing arguments and a missing key
+- [ ] `minikv -dir <path>` opens the store and starts the shell (while the store is in memory, any argument is refused and the banner says nothing is saved)
+- [x] Commands `put <key> <value>`, `get <key>` and `delete <key>`
+- [x] Command `keys` prints every key, one per line
+- [ ] Command `exit` leaves the shell (today it gives the unknown-command message, and Ctrl-D is the way out)
+- [ ] Command `help` lists the commands
+- [x] For `put`, the value is the rest of the line
+- [x] Prompt shown only when stdin is a terminal
+- [x] Banner on a terminal that lists the commands
+- [x] Piped input works: `echo "put a 1" | minikv`
+- [ ] Ctrl-D and Ctrl-C close the store cleanly (both stop the shell today, but there is no `Close` to call yet)
+- [x] Clear messages for an unknown command, missing arguments and a missing key
+- [ ] Design: whether the shell needs a way to type a key that contains spaces, or a value that is empty or starts or ends with a space (none of these can be typed today)
 
 Tests:
 
-- [ ] Scripted shell sessions compared against expected output
+- [x] Scripted shell sessions compared against expected output
+- [ ] Automated test of the banner and prompt on a real terminal (checked by hand so far)
 
 ## Stage 3: multiple files and durability (v1)
 
@@ -77,7 +103,7 @@ Tests:
 - [ ] Design: how a failed background sync is reported to the caller
 - [ ] Background sync in interval mode, stopped cleanly by `Close`
 - [ ] Explicit `Sync()`
-- [ ] README updated with usage for the library and the shell
+- [ ] README updated with usage for the library and the shell (the shell part is in)
 
 Tests:
 
@@ -129,7 +155,7 @@ Tests:
 
 Bitcask has no range scans, because its index is a hash table. Adding them changes the in-memory index only, not the files on disk.
 
-- [ ] Design: keep the index ordered, or sort keys when a scan is requested
+- [ ] Design: keep the index ordered, or sort keys when a scan is requested (`Keys` sorts on every call today)
 - [ ] Design: scan API (start and end keys, limit, iterator or callback)
 - [ ] Design: what a scan sees when writes happen during it
 - [ ] `Scan` returns keys in order between a start and an end key

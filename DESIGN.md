@@ -112,7 +112,7 @@ One package with unexported helpers is enough at this size. Split into `internal
 
 An interactive shell from the first version, started by `minikv -dir <path>`.
 
-- **Commands:** `put <key> <value>`, `get <key>`, `delete <key>`, `help`, `exit`. For `put`, the value is the rest of the line, so it can contain spaces.
+- **Commands:** `put <key> <value>`, `get <key>`, `delete <key>`, `keys`, `help`, `exit`. For `put`, the value is the rest of the line, so it can contain spaces. `keys` prints every key in the store, one per line.
 - **Input and output** go through an `io.Reader` and `io.Writer`, so tests can feed a script and piped input works (`echo "put a 1" | minikv -dir data`). There is no separate one-shot mode.
 - **Prompt** shown only when stdin is a terminal.
 - **No line editing or history.** The standard library has no readline.
@@ -141,7 +141,8 @@ Not testable here:
 ## Open
 
 - **Record and file header layout:** field sizes, byte order, checksum algorithm and what it covers, the magic number.
-- **Limits and defaults:** maximum key and value sizes, default maximum file size.
+- **Limits and defaults:** maximum key and value sizes, whether an empty key is allowed, default maximum file size.
 - **Compaction:** what triggers it, how the merged file is numbered, and how a crash in the middle is recovered.
 - **Range scans:** ordered index or sort on demand, the scan API, and what a scan sees when writes happen during it.
-- **The library API in detail:** signatures, error values such as key-not-found, and whether keys and values are `[]byte` or `string`.
+- **The library API in detail.** Settled: keys and values are `[]byte`, `Get` returns `ErrNotFound` for a missing key, deleting a missing key succeeds, and `Keys` lists every key in byte order. Still open: the signature of `Open` and its options, the other error values, and whether the in-memory `New()` stays once `Open` exists.
+- **Shell input:** whether the shell needs a way to type a key that contains spaces, or a value that is empty or starts or ends with a space.
