@@ -1,0 +1,213 @@
+package minikv
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// Every data file starts with a 5-byte header: the four magic bytes, then
+// one byte with the version of the format.
+const (
+	fileMagic      = "MKVD"
+	fileVersion    = 1
+	fileHeaderSize = len(fileMagic) + 1
+
+	dataFileSuffix = ".data"
+)
+
+// dataFileName returns the name of the data file with the given number,
+// such as 000001.data.
+func dataFileName(number int) string {
+	return fmt.Sprintf("%06d%s", number, dataFileSuffix)
+}
+
+// parseDataFileName returns the number of the data file called name. It
+// reports false for any name that dataFileName would not produce.
+func parseDataFileName(name string) (number int, ok bool) {
+	digits, ok := strings.CutSuffix(name, dataFileSuffix)
+	if !ok {
+		return 0, false
+	}
+	number, err := strconv.Atoi(digits)
+	if err != nil || number < 1 || dataFileName(number) != name {
+		return 0, false
+	}
+	return number, true
+}
+
+// listDataFiles returns the numbers of the data files in dir, lowest first.
+// Anything else in the directory is ignored.
+func listDataFiles(dir string) ([]int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("minikv: %w", err)
+	}
+	var numbers []int
+	for _, entry := range entries {
+		if number, ok := parseDataFileName(entry.Name()); ok {
+			numbers = append(numbers, number)
+		}
+	}
+	slices.Sort(numbers)
+	return numbers, nil
+}
+
+// dataFile is the newest data file of a store, open for appending.
+type dataFile struct {
+	f      *os.File
+	number int
+	// size is the length of the file in bytes.
+	size int64
+}
+
+// createDataFile creates the data file with the given number in dir, which
+// must not have one yet, and writes its header.
+func createDataFile(dir string, number int) (*dataFile, error) {
+	path := filepath.Join(dir, dataFileName(number))
+	// O_APPEND makes every write land at the end of the file.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("minikv: %w", err)
+	}
+	if _, err := f.Write(fileHeader()); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("minikv: %w", err)
+	}
+	return &dataFile{f: f, number: number, size: int64(fileHeaderSize)}, nil
+}
+
+// openNewestDataFile opens the data file with the given number in dir,
+// which must be the newest one, applies its records to values and leaves it
+// ready for appending.
+//
+// Only the newest file can have been cut short by a crash, so only here is
+// that repaired: a header that is incomplete is completed, and a last
+// record that is incomplete or fails its checksum is cut off.
+func openNewestDataFile(dir string, number int, values map[string][]byte) (*dataFile, error) {
+	path := filepath.Join(dir, dataFileName(number))
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		return nil, fmt.Errorf("minikv: %w", err)
+	}
+	size, err := func() (int64, error) {
+		if err := completeHeader(f); err != nil {
+			return 0, err
+		}
+		end, size, err := replay(f, values)
+		if err != nil || end == size {
+			return size, err
+		}
+		return end, f.Truncate(end)
+	}()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("minikv: %s: %w", path, err)
+	}
+	return &dataFile{f: f, number: number, size: size}, nil
+}
+
+// replayOldDataFile applies the records of the data file with the given
+// number in dir, which is not the newest one, to values. The file is opened
+// for reading only and must be intact from its header to its last record.
+func replayOldDataFile(dir string, number int, values map[string][]byte) error {
+	path := filepath.Join(dir, dataFileName(number))
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("minikv: %w", err)
+	}
+	defer f.Close()
+
+	err = checkHeader(f)
+	if err == nil {
+		var end, size int64
+		end, size, err = replay(f, values)
+		if err == nil && end != size {
+			err = fmt.Errorf("incomplete or corrupt record at offset %d, at the end of a data file that is not the newest", end)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("minikv: %s: %w", path, err)
+	}
+	return nil
+}
+
+func fileHeader() []byte {
+	return append([]byte(fileMagic), fileVersion)
+}
+
+// errShortHeader is returned by checkHeader for a file that holds only the
+// first bytes of a file header, or nothing.
+var errShortHeader = errors.New("the file ends before the end of its file header")
+
+// checkHeader checks that f starts with a file header this version
+// understands.
+func checkHeader(f *os.File) error {
+	want := fileHeader()
+	header := make([]byte, fileHeaderSize)
+	n, err := f.ReadAt(header, 0)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	if n < fileHeaderSize {
+		if bytes.HasPrefix(want, header[:n]) {
+			return errShortHeader
+		}
+		return fmt.Errorf("not a minikv data file: it is %d bytes long, shorter than the %d-byte file header, and starts with % x", n, fileHeaderSize, header[:n])
+	}
+	if string(header[:len(fileMagic)]) != fileMagic {
+		return fmt.Errorf("not a minikv data file: it starts with % x, not with the magic number % x", header[:len(fileMagic)], fileMagic)
+	}
+	if version := header[len(fileMagic)]; version != fileVersion {
+		return fmt.Errorf("data file format version %d is not supported, only version %d is", version, fileVersion)
+	}
+	return nil
+}
+
+// completeHeader is checkHeader for the newest file: a header whose write
+// was cut short, which includes an empty file, is replaced by a whole one.
+func completeHeader(f *os.File) error {
+	err := checkHeader(f)
+	if err != errShortHeader {
+		return err
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	_, err = f.Write(fileHeader())
+	return err
+}
+
+// append writes record at the end of the file with a single write and no
+// buffering, so the operating system has all of it when append returns.
+func (d *dataFile) append(record []byte) error {
+	n, err := d.f.Write(record)
+	d.size += int64(n)
+	if err != nil {
+		return fmt.Errorf("minikv: %w", err)
+	}
+	return nil
+}
+
+// sync flushes the file to disk.
+func (d *dataFile) sync() error {
+	if err := d.f.Sync(); err != nil {
+		return fmt.Errorf("minikv: %w", err)
+	}
+	return nil
+}
+
+// close syncs the file to disk and closes it.
+func (d *dataFile) close() error {
+	syncErr := d.sync()
+	if err := d.f.Close(); err != nil {
+		return fmt.Errorf("minikv: %w", err)
+	}
+	return syncErr
+}

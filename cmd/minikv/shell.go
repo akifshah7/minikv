@@ -13,21 +13,37 @@ import (
 const (
 	prompt   = "> "
 	commands = "put <key> <value>, get <key>, delete <key>, keys"
-	banner   = "minikv: in-memory store, nothing is saved when you leave.\n" +
-		"Commands: " + commands + ". Ctrl-D to quit.\n"
+
+	// The second line of every banner.
+	commandsLine = "Commands: " + commands + ". Ctrl-D to quit.\n"
+
+	// memoryBanner is the banner of a shell that was started without -dir.
+	memoryBanner = "minikv: in-memory store, nothing is saved when you leave.\n" + commandsLine
 
 	// blanks separate the words of a command and are trimmed from both
 	// ends of a line.
 	blanks = " \t\r\n"
 )
 
+// dirBanner returns the banner of a shell whose store is kept in dir and
+// held keys keys when the shell started.
+func dirBanner(dir string, keys int) string {
+	count := fmt.Sprintf("%d keys", keys)
+	if keys == 1 {
+		count = "1 key"
+	}
+	return fmt.Sprintf("minikv: store in %s, %s. Changes are saved as you make them.\n", dir, count) + commandsLine
+}
+
 // runShell reads commands from in, one per line, runs them against db and
-// writes the results to out, until in is exhausted. With interactive set it
-// also writes a banner and a prompt before each line.
+// writes the results to out, until in is exhausted. A non-empty banner makes
+// the shell interactive: it writes the banner first and a prompt before
+// each line.
 //
 // A command that fails is reported on out and the shell carries on. The
 // returned error is only for a failure to read in or write out.
-func runShell(db *minikv.DB, in io.Reader, out io.Writer, interactive bool) error {
+func runShell(db *minikv.DB, in io.Reader, out io.Writer, banner string) error {
+	interactive := banner != ""
 	if interactive {
 		if _, err := io.WriteString(out, banner); err != nil {
 			return err

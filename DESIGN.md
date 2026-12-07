@@ -47,6 +47,43 @@ In from the first version:
 - **Numbered data files**, such as `000012.data`. Files replay in number order, and a sidecar file such as `000012.hint` can pair with a data file later.
 - **A header on every data file** with a magic number and a version byte, so later format changes can be detected and handled.
 
+### Rollover
+
+- **The limit** is `Options.MaxFileSize`, in bytes, 64 MiB by default. It is not stored with the data, so a store can be opened with a different limit each time.
+- **When:** before a `Put` or `Delete` writes its record. If the record would take the newest file past the limit, that file is synced and closed, the next number is created with its header, and the record goes there. A file therefore never grows past the limit, and may reach it exactly.
+- **A record larger than the limit** is still written, alone in a file of its own. A file that holds no record yet takes any record, so no file is left with only a header.
+- **Older files are never written again.** The store holds no open handle on them, and `Open` opens them for reading only. Their permissions on disk are not changed.
+- **On open** the data files are found by name and read in number order; the highest number is the newest, and new records go to it. The numbers need not be consecutive, since compaction will leave gaps. A name that `%06d.data` would not produce is not a data file, and anything that is not a data file is ignored.
+
+### File header
+
+Five bytes at the start of every data file:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | Magic number: the ASCII bytes `MKVD` (`4d 4b 56 44`) |
+| 4 | 1 | Format version, currently `1` |
+
+`Open` writes the header to a file that is new or empty, and refuses a file with another magic number or another version. A file shorter than five bytes is refused too, unless its bytes are the start of the header: that is a header whose write was cut short, and `Open` completes it.
+
+### Record
+
+Records follow the header with nothing between them. A record is a 13-byte header, then the key, then the value. Integers are little-endian.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | CRC-32C (Castagnoli) of every byte of the record after this field |
+| 4 | 1 | Flags. Bit 0 marks a tombstone; the other bits are zero |
+| 5 | 4 | Key length in bytes |
+| 9 | 4 | Value length in bytes |
+| 13 | | Key, then value |
+
+- The checksum covers the flags and both lengths as well as the key and value, so a damaged length is caught too.
+- A tombstone has the key that was deleted and a value length of zero.
+- `Delete` appends a tombstone even when the key is not in the store. This was needed while `Open` did not read the file back. Now that it does, the tombstone for a missing key could be skipped; it is kept for the time being.
+- CRC-32C rather than the IEEE polynomial: it detects more errors and Go's `hash/crc32` uses the CPU instruction for it.
+- The 32-bit length fields cap a key and a value at 4 GiB − 1 each. Lower limits are still open.
+
 ## Hint files (deferred)
 
 A hint file holds only what a scan of its data file would produce (key, offset, size), so adding hints later needs no change to the data file format. A missing or corrupt hint falls back to scanning.
@@ -85,6 +122,19 @@ On open, the data files are scanned in number order to rebuild the index.
 - **A bad or incomplete record at the tail of the newest file** is a torn write. The file is truncated there and the store opens.
 - **A bad checksum anywhere else** is corruption. `Open` returns an error naming the file and offset, and does not drop data silently.
 
+As built, with no index yet: `Open` reads every data file from start to end, in number order, and replays every put and tombstone into the in-memory map of keys and values. The two rules above come out as follows. Only the newest file is ever repaired. In an older file, a record that is cut short, a last record that fails its checksum, and a missing or incomplete file header all make `Open` fail.
+
+- **Torn write, cut off:** the last record runs past the end of the file (its header is incomplete, or its lengths ask for more bytes than are left), or it ends exactly at the end of the file and fails its checksum.
+- **Corruption, `Open` fails:** a record fails its checksum and more bytes follow it. The file is not changed.
+- **Also refused, wherever it is:** a record with a correct checksum but a flag this version does not know, or a tombstone that carries a value. Only another version or another program can have written it.
+- Lengths are checked against the size of the file before any memory is allocated for the record.
+
+Three cases the scan cannot get right with the current format:
+
+- **A damaged length in the middle of the file that points past the end** looks exactly like a torn write at the tail. `Open` truncates there, and the records after it are lost without an error. A second checksum over the record header alone would tell the two apart, at the cost of a format change.
+- **A tail of zeros longer than one record header**, which some filesystems leave after a power loss when the file was extended but the data never reached the disk, is reported as corruption rather than cut off, because bytes follow the bad record. `Open` fails; nothing is lost, but the file needs fixing by hand.
+- **An older file cut exactly on a record boundary** looks complete. `Open` succeeds, and the records after the cut are missing without an error. A cut anywhere inside a record or inside the file header is caught. Nothing in the format says how many records or bytes a finished file should hold; a record count, length or checksum for each closed file would, and the hint file written at rollover is a natural place for it. In the newest file the same cut cannot be told from a store that simply stopped there, so this is only about older files.
+
 ## Repository layout
 
 The library is package `minikv` at the repository root. The shell lives in `cmd/minikv` and uses only the public API.
@@ -110,13 +160,14 @@ One package with unexported helpers is enough at this size. Split into `internal
 
 ## Shell
 
-An interactive shell from the first version, started by `minikv -dir <path>`.
+An interactive shell from the first version, started by `minikv -dir <path>`. The directory is created if it does not exist. Without `-dir` the shell runs on an in-memory store and says so in its banner; that mode goes away if the in-memory `New()` does.
 
 - **Commands:** `put <key> <value>`, `get <key>`, `delete <key>`, `keys`, `help`, `exit`. For `put`, the value is the rest of the line, so it can contain spaces. `keys` prints every key in the store, one per line.
 - **Input and output** go through an `io.Reader` and `io.Writer`, so tests can feed a script and piped input works (`echo "put a 1" | minikv -dir data`). There is no separate one-shot mode.
 - **Prompt** shown only when stdin is a terminal.
 - **No line editing or history.** The standard library has no readline.
-- **Exit:** Ctrl-D and Ctrl-C both close the store cleanly, which syncs it.
+- **Exit:** Ctrl-D and Ctrl-C both close the store cleanly, which syncs it. As built, only Ctrl-D does: Ctrl-C ends the process without `Close`. Nothing is lost by that, because every `put` and `delete` is already with the OS when its `OK` is printed; only the final sync is skipped.
+- **Exit status:** 0 after a normal end, 1 when the store cannot be opened or closed or the shell cannot read or write, 2 for bad arguments.
 
 The shell holds the store open for a long time, so between operations it relies on the sync interval, and a second shell on the same directory is refused by the lock.
 
@@ -140,9 +191,11 @@ Not testable here:
 
 ## Open
 
-- **Record and file header layout:** field sizes, byte order, checksum algorithm and what it covers, the magic number.
-- **Limits and defaults:** maximum key and value sizes, whether an empty key is allowed, default maximum file size.
+- **Limits and defaults:** maximum key and value sizes below the 4 GiB − 1 that the record format allows, and whether an empty key is allowed. The default maximum file size is 64 MiB.
+- **Durable file creation:** the directory is not synced after a data file is created, so after a power loss a new file can be missing altogether. This belongs with the sync modes.
+- **Recovery gaps:** whether to add a checksum over the record header, so a damaged length in the middle of a file is not taken for a torn tail; whether a tail of zeros should be cut off instead of failing `Open`; and how to notice an older file that was cut exactly on a record boundary. All three are described under Recovery.
+- **Tombstones for missing keys:** whether `Delete` skips the tombstone when the key is not in the store, now that `Open` reads the file back.
 - **Compaction:** what triggers it, how the merged file is numbered, and how a crash in the middle is recovered.
 - **Range scans:** ordered index or sort on demand, the scan API, and what a scan sees when writes happen during it.
-- **The library API in detail.** Settled: keys and values are `[]byte`, `Get` returns `ErrNotFound` for a missing key, deleting a missing key succeeds, and `Keys` lists every key in byte order. Still open: the signature of `Open` and its options, the other error values, and whether the in-memory `New()` stays once `Open` exists.
+- **The library API in detail.** Settled: keys and values are `[]byte`, `Get` returns `ErrNotFound` for a missing key, deleting a missing key succeeds, and `Keys` lists every key in byte order. `Open(dir string, options *Options) (*DB, error)` creates the directory if it is missing; `nil` options and the zero value of each field mean the default. Still open: the other error values (the errors from `Open` and `Put` are plain messages so far), what a store does after `Close`, and whether the in-memory `New()` stays.
 - **Shell input:** whether the shell needs a way to type a key that contains spaces, or a value that is empty or starts or ends with a space.

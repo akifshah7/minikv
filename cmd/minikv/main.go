@@ -2,24 +2,85 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"minikv"
 )
 
+const usage = `usage: minikv [-dir <path> [-max-file-size <bytes>]]
+  -dir <path>   keep the store in this directory, which is created if it
+                does not exist. Without -dir the store is in memory only
+                and nothing is saved.
+  -max-file-size <bytes>
+                start the next data file (000002.data and so on) when a
+                record would take the newest one past this size. The
+                default is 67108864, which is 64 MiB.
+`
+
 func main() {
-	if len(os.Args) > 1 {
-		fmt.Fprintln(os.Stderr, "usage: minikv")
-		fmt.Fprintln(os.Stderr, "minikv takes no arguments yet: the store is in memory only and nothing is saved.")
-		os.Exit(2)
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, isTerminal(os.Stdin)))
+}
+
+// run is the whole program: it opens the store that args ask for, runs the
+// shell on in and out, closes the store and returns the exit status.
+// Messages about what went wrong go to errOut. With interactive set the
+// shell shows a banner and prompts.
+func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) int {
+	flags := flag.NewFlagSet("minikv", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+	flags.Usage = func() { io.WriteString(errOut, usage) }
+	dir := flags.String("dir", "", "")
+	maxFileSize := flags.Int64("max-file-size", minikv.DefaultMaxFileSize, "")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return 0
+	} else if err != nil {
+		return 2
+	}
+	given := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	dirGiven := given["dir"]
+	switch {
+	case flags.NArg() > 0:
+		fmt.Fprintf(errOut, "minikv: unexpected argument %q\n%s", flags.Arg(0), usage)
+		return 2
+	case dirGiven && *dir == "":
+		fmt.Fprintf(errOut, "minikv: -dir needs the path of a directory\n%s", usage)
+		return 2
+	case given["max-file-size"] && !dirGiven:
+		fmt.Fprintf(errOut, "minikv: -max-file-size needs -dir, a store in memory has no files\n%s", usage)
+		return 2
+	case *maxFileSize <= 0:
+		fmt.Fprintf(errOut, "minikv: -max-file-size is %d, it must be at least 1\n%s", *maxFileSize, usage)
+		return 2
 	}
 
-	db := minikv.New()
-	if err := runShell(db, os.Stdin, os.Stdout, isTerminal(os.Stdin)); err != nil {
-		fmt.Fprintln(os.Stderr, "minikv:", err)
-		os.Exit(1)
+	db, banner := minikv.New(), memoryBanner
+	if dirGiven {
+		var err error
+		if db, err = minikv.Open(*dir, &minikv.Options{MaxFileSize: *maxFileSize}); err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+		banner = dirBanner(*dir, len(db.Keys()))
 	}
+	if !interactive {
+		banner = ""
+	}
+
+	status := 0
+	if err := runShell(db, in, out, banner); err != nil {
+		fmt.Fprintln(errOut, "minikv:", err)
+		status = 1
+	}
+	if err := db.Close(); err != nil {
+		fmt.Fprintln(errOut, err)
+		status = 1
+	}
+	return status
 }
 
 // isTerminal reports whether f looks like a terminal. The standard library

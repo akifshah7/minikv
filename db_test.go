@@ -254,14 +254,43 @@ func sortedKeys(model map[string][]byte) []string {
 	return keys
 }
 
-// TestAgainstMap runs a long random sequence of puts, gets, deletes and key
-// listings against both the store and a plain map, and compares them after
-// every step.
 func TestAgainstMap(t *testing.T) {
+	runAgainstMap(t, minikv.New(), nil)
+}
+
+// runAgainstMap runs a long random sequence of puts, gets, deletes and key
+// listings against both db, which must be empty, and a plain map, and
+// compares them after every step. With reopen set, it also replaces the
+// store at random moments by the one reopen returns for it, and compares
+// everything again. It returns the store it ended with and the puts and
+// deletes it made, in order.
+func runAgainstMap(t *testing.T, db *minikv.DB, reopen func(*minikv.DB) *minikv.DB) (*minikv.DB, []record) {
+	t.Helper()
 	const seed = 1
 	rng := rand.New(rand.NewSource(seed))
-	db := minikv.New()
 	model := make(map[string][]byte)
+	var writes []record
+
+	// checkAll compares the key listing and every key the sequence can
+	// use, so that deleted keys are checked as well as live ones.
+	checkAll := func(when string) {
+		t.Helper()
+		wantKeys(t, db, sortedKeys(model)...)
+		for i := 0; i < 50; i++ {
+			key := fmt.Sprintf("key-%d", i)
+			got, err := db.Get([]byte(key))
+			want, ok := model[key]
+			if !ok {
+				if !errors.Is(err, minikv.ErrNotFound) {
+					t.Fatalf("seed %d, %s: Get(%q) = %x, %v; want ErrNotFound", seed, when, key, got, err)
+				}
+				continue
+			}
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("seed %d, %s: Get(%q) = %x, %v; want %x", seed, when, key, got, err, want)
+			}
+		}
+	}
 
 	// Few distinct keys, so that overwrites, hits and deletes of present
 	// keys are common.
@@ -270,6 +299,11 @@ func TestAgainstMap(t *testing.T) {
 	}
 
 	for step := 0; step < 20000; step++ {
+		if reopen != nil && rng.Intn(100) == 0 {
+			db = reopen(db)
+			checkAll(fmt.Sprintf("after reopening at step %d", step))
+		}
+
 		key := randomKey()
 		switch op := rng.Intn(10); {
 		case op < 4:
@@ -279,12 +313,14 @@ func TestAgainstMap(t *testing.T) {
 				t.Fatalf("seed %d step %d: Put(%q): %v", seed, step, key, err)
 			}
 			model[string(key)] = value
+			writes = append(writes, record{key: key, value: value})
 			continue
 		case op < 6:
 			if err := db.Delete(key); err != nil {
 				t.Fatalf("seed %d step %d: Delete(%q): %v", seed, step, key, err)
 			}
 			delete(model, string(key))
+			writes = append(writes, record{key: key, tombstone: true})
 			continue
 		case op < 7:
 			wantKeys(t, db, sortedKeys(model)...)
@@ -303,24 +339,8 @@ func TestAgainstMap(t *testing.T) {
 		}
 	}
 
-	wantKeys(t, db, sortedKeys(model)...)
-
-	// Every key the sequence could have used, so that deleted keys are
-	// checked as well as live ones.
-	for i := 0; i < 50; i++ {
-		key := fmt.Sprintf("key-%d", i)
-		got, err := db.Get([]byte(key))
-		want, ok := model[key]
-		if !ok {
-			if !errors.Is(err, minikv.ErrNotFound) {
-				t.Fatalf("seed %d, final check: Get(%q) = %x, %v; want ErrNotFound", seed, key, got, err)
-			}
-			continue
-		}
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("seed %d, final check: Get(%q) = %x, %v; want %x", seed, key, got, err, want)
-		}
-	}
+	checkAll("final check")
+	return db, writes
 }
 
 func Example() {

@@ -15,7 +15,11 @@ const unknownSuffix = "; the commands are: put <key> <value>, get <key>, delete 
 func session(t *testing.T, input string, interactive bool) string {
 	t.Helper()
 	var out strings.Builder
-	if err := runShell(minikv.New(), strings.NewReader(input), &out, interactive); err != nil {
+	banner := ""
+	if interactive {
+		banner = memoryBanner
+	}
+	if err := runShell(minikv.New(), strings.NewReader(input), &out, banner); err != nil {
 		t.Fatalf("runShell: %v", err)
 	}
 	return out.String()
@@ -184,7 +188,7 @@ func TestScriptedSessions(t *testing.T) {
 
 func TestInteractiveSessionShowsBannerAndPrompts(t *testing.T) {
 	got := session(t, "put a 1\n\nget a\n", true)
-	want := banner + "> OK\n> > 1\n> \n"
+	want := memoryBanner + "> OK\n> > 1\n> \n"
 	if got != want {
 		t.Errorf(" got %q\nwant %q", got, want)
 	}
@@ -192,7 +196,7 @@ func TestInteractiveSessionShowsBannerAndPrompts(t *testing.T) {
 
 func TestInteractiveKeysOfEmptyStore(t *testing.T) {
 	got := session(t, "keys\nput a 1\nkeys\n", true)
-	want := banner + "> > OK\n> a\n> \n"
+	want := memoryBanner + "> > OK\n> a\n> \n"
 	if got != want {
 		t.Errorf(" got %q\nwant %q", got, want)
 	}
@@ -200,7 +204,7 @@ func TestInteractiveKeysOfEmptyStore(t *testing.T) {
 
 func TestInteractiveSessionEndingMidLine(t *testing.T) {
 	got := session(t, "put a 1\nget a", true)
-	want := banner + "> OK\n> 1\n"
+	want := memoryBanner + "> OK\n> 1\n"
 	if got != want {
 		t.Errorf(" got %q\nwant %q", got, want)
 	}
@@ -232,7 +236,7 @@ func TestShellUsesTheStoreItIsGiven(t *testing.T) {
 	}
 
 	var out strings.Builder
-	if err := runShell(db, strings.NewReader("get before\nget empty\nput during the shell\n"), &out, false); err != nil {
+	if err := runShell(db, strings.NewReader("get before\nget empty\nput during the shell\n"), &out, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := out.String(), "shell\n\nOK\n"; got != want {
@@ -255,10 +259,10 @@ func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
 func TestWriteErrorStopsTheShell(t *testing.T) {
 	want := errors.New("pipe closed")
-	for _, interactive := range []bool{false, true} {
-		err := runShell(minikv.New(), strings.NewReader("put a 1\nget a\n"), failingWriter{want}, interactive)
+	for _, banner := range []string{"", memoryBanner} {
+		err := runShell(minikv.New(), strings.NewReader("put a 1\nget a\n"), failingWriter{want}, banner)
 		if !errors.Is(err, want) {
-			t.Errorf("interactive=%v: runShell = %v, want %v", interactive, err, want)
+			t.Errorf("banner %q: runShell = %v, want %v", banner, err, want)
 		}
 	}
 }
@@ -267,7 +271,7 @@ func TestReadErrorStopsTheShell(t *testing.T) {
 	want := errors.New("input broke")
 	in := io.MultiReader(strings.NewReader("put a 1\nget a\nget"), failingReader{want})
 	var out strings.Builder
-	err := runShell(minikv.New(), in, &out, false)
+	err := runShell(minikv.New(), in, &out, "")
 	if !errors.Is(err, want) {
 		t.Errorf("runShell = %v, want %v", err, want)
 	}

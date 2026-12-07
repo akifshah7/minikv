@@ -1,0 +1,548 @@
+package minikv_test
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"minikv"
+)
+
+func fileName(number int) string {
+	return fmt.Sprintf("%06d.data", number)
+}
+
+func mustOpenWith(t *testing.T, dir string, maxFileSize int64) *minikv.DB {
+	t.Helper()
+	db, err := minikv.Open(dir, &minikv.Options{MaxFileSize: maxFileSize})
+	if err != nil {
+		t.Fatalf("Open(%q) with MaxFileSize %d: %v", dir, maxFileSize, err)
+	}
+	return db
+}
+
+// dirNames returns the names of everything in dir, sorted.
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, len(entries))
+	for i, entry := range entries {
+		names[i] = entry.Name()
+	}
+	return names
+}
+
+// wantFiles checks that dir holds exactly the data files 000001.data,
+// 000002.data and so on, one for each element of want, and that each file
+// holds exactly the records of its element.
+func wantFiles(t *testing.T, dir string, want ...[]record) {
+	t.Helper()
+	names := make([]string, len(want))
+	for i := range want {
+		names[i] = fileName(i + 1)
+	}
+	if got := dirNames(t, dir); !slices.Equal(got, names) {
+		t.Fatalf("the store directory holds %q, want %q", got, names)
+	}
+	for i, records := range want {
+		wantRecords(t, filepath.Join(dir, names[i]), records)
+	}
+}
+
+// readDir returns the content of every file in dir, by name.
+func readDir(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	files := make(map[string][]byte)
+	for _, name := range dirNames(t, dir) {
+		files[name] = mustReadFile(t, filepath.Join(dir, name))
+	}
+	return files
+}
+
+// wantDirUnchanged checks that dir holds the same files with the same
+// content as when before was read.
+func wantDirUnchanged(t *testing.T, dir string, before map[string][]byte) {
+	t.Helper()
+	after := readDir(t, dir)
+	if len(after) != len(before) {
+		t.Fatalf("the store directory holds %q, want the %d files it held before", dirNames(t, dir), len(before))
+	}
+	for name, content := range before {
+		if !bytes.Equal(after[name], content) {
+			t.Fatalf("%s changed: it was %d bytes and is %d now", name, len(content), len(after[name]))
+		}
+	}
+}
+
+// allRecords returns the records of every data file in dir, in the order
+// the store reads them, and the number of files.
+func allRecords(t *testing.T, dir string) (records []record, files int) {
+	t.Helper()
+	names := dirNames(t, dir)
+	for i, name := range names {
+		if name != fileName(i+1) {
+			t.Fatalf("the store directory holds %q, want data files numbered from 1 without gaps", names)
+		}
+		records = append(records, readRecords(t, filepath.Join(dir, name))...)
+	}
+	return records, len(names)
+}
+
+// Every record in these tests is a put of a 2-byte key and a 2-byte value:
+// 17 bytes. The file header is 5.
+func TestRolloverStartsTheNextFile(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpenWith(t, dir, 64) // room for the header and three records
+
+	var puts []record
+	for i := 1; i <= 7; i++ {
+		key, value := fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i)
+		mustPut(t, db, key, value)
+		puts = append(puts, putRecord(key, value))
+	}
+	wantFiles(t, dir, puts[0:3], puts[3:6], puts[6:7])
+	for _, name := range dirNames(t, dir) {
+		if size := len(mustReadFile(t, filepath.Join(dir, name))); size > 64 {
+			t.Errorf("%s is %d bytes, over the limit of 64", name, size)
+		}
+	}
+
+	// Everything is still found, whichever file it is in.
+	for _, put := range puts {
+		wantValue(t, db, string(put.key), string(put.value))
+	}
+	mustClose(t, db)
+	wantFiles(t, dir, puts[0:3], puts[3:6], puts[6:7])
+}
+
+func TestFileMayReachTheLimitButNotPassIt(t *testing.T) {
+	a, b, c := putRecord("k1", "v1"), putRecord("k2", "v2"), putRecord("k3", "v3")
+	tests := []struct {
+		limit int64
+		want  [][]record
+	}{
+		{39, [][]record{{a, b}, {c}}}, // header and two records are exactly 39 bytes
+		{38, [][]record{{a}, {b}, {c}}},
+		{56, [][]record{{a, b, c}}},
+		{55, [][]record{{a, b}, {c}}},
+	}
+	for _, test := range tests {
+		dir := t.TempDir()
+		db := mustOpenWith(t, dir, test.limit)
+		for _, put := range []record{a, b, c} {
+			mustPut(t, db, string(put.key), string(put.value))
+		}
+		mustClose(t, db)
+		wantFiles(t, dir, test.want...)
+	}
+}
+
+// A record that is larger than the limit goes into a file of its own. No
+// file is left with only a header.
+func TestRecordLargerThanTheLimit(t *testing.T) {
+	small1, small2 := putRecord("k1", "v1"), putRecord("k2", "v2")
+	big := putRecord("big", strings.Repeat("x", 100))
+
+	dir := t.TempDir()
+	db := mustOpenWith(t, dir, 30)
+	mustPut(t, db, "k1", "v1")
+	mustPut(t, db, "big", string(big.value))
+	mustPut(t, db, "k2", "v2")
+	wantFiles(t, dir, []record{small1}, []record{big}, []record{small2})
+	wantValue(t, db, "big", string(big.value))
+	mustClose(t, db)
+
+	// The same when it is the first record of the store, or every record.
+	dir = t.TempDir()
+	db = mustOpenWith(t, dir, 1)
+	mustPut(t, db, "big", string(big.value))
+	mustPut(t, db, "k1", "v1")
+	mustPut(t, db, "k2", "v2")
+	mustClose(t, db)
+	wantFiles(t, dir, []record{big}, []record{small1}, []record{small2})
+}
+
+func TestDeleteRollsOverToo(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpenWith(t, dir, 40)
+	mustPut(t, db, "k1", "v1")   // 17 bytes
+	mustDelete(t, db, "k1")      // 15 bytes, file 1 is now 37
+	mustDelete(t, db, "k2")      // does not fit
+	mustDelete(t, db, "k3")      // file 2 is now 35
+	mustPut(t, db, "k1", "back") // 19 bytes, does not fit
+	wantFiles(t, dir,
+		[]record{putRecord("k1", "v1"), tombstone("k1")},
+		[]record{tombstone("k2"), tombstone("k3")},
+		[]record{putRecord("k1", "back")})
+	wantKeys(t, db, "k1")
+	mustClose(t, db)
+}
+
+// Once the store has moved on to the next file, it never writes to an older
+// one again, whatever happens to the keys in it.
+func TestOlderFilesAreNeverWrittenAgain(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpenWith(t, dir, 64)
+	for i := 1; i <= 7; i++ {
+		mustPut(t, db, fmt.Sprintf("k%d", i), "v1")
+	}
+	file1, file2 := filepath.Join(dir, fileName(1)), filepath.Join(dir, fileName(2))
+	before1, before2 := mustReadFile(t, file1), mustReadFile(t, file2)
+
+	unchanged := func(when string) {
+		t.Helper()
+		if !bytes.Equal(mustReadFile(t, file1), before1) || !bytes.Equal(mustReadFile(t, file2), before2) {
+			t.Fatalf("%s: an older data file changed", when)
+		}
+	}
+
+	mustPut(t, db, "k1", "v2") // overwrites a key whose record is in file 1
+	mustDelete(t, db, "k2")    // and deletes another
+	mustDelete(t, db, "k4")    // and one in file 2
+	unchanged("after overwrites and deletes")
+	mustClose(t, db)
+	unchanged("after Close")
+
+	db = mustOpenWith(t, dir, 64)
+	unchanged("after reopening")
+	for i := 1; i <= 7; i++ {
+		mustPut(t, db, fmt.Sprintf("k%d", i), "v3")
+	}
+	mustClose(t, db)
+	unchanged("after a second session")
+
+	// With a much larger limit the store still only adds to the newest.
+	db = mustOpenWith(t, dir, 1<<20)
+	mustPut(t, db, "k1", "v4")
+	mustClose(t, db)
+	unchanged("after a session with a larger limit")
+}
+
+func TestReopenReadsEveryFileInOrder(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpenWith(t, dir, 1) // every record in a file of its own
+	want := make(map[string]string)
+	for round := 0; round < 3; round++ {
+		for i := 0; i < 8; i++ {
+			key, value := fmt.Sprintf("key-%d", i), fmt.Sprintf("round-%d", round)
+			// Later files overwrite and delete what earlier ones hold.
+			if (i+round)%4 == 3 {
+				mustDelete(t, db, key)
+				delete(want, key)
+			} else {
+				mustPut(t, db, key, value)
+				want[key] = value
+			}
+		}
+	}
+	wantState(t, db, want)
+	mustClose(t, db)
+	if _, files := allRecords(t, dir); files != 24 {
+		t.Fatalf("the store has %d data files, want 24", files)
+	}
+
+	for _, limit := range []int64{1, 64, 0} {
+		db = mustOpenWith(t, dir, limit)
+		wantState(t, db, want)
+		mustClose(t, db)
+	}
+}
+
+func TestReopenContinuesInTheNewestFile(t *testing.T) {
+	dir := t.TempDir()
+	var puts []record
+	put := func(db *minikv.DB, i int) {
+		t.Helper()
+		key, value := fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i)
+		mustPut(t, db, key, value)
+		puts = append(puts, putRecord(key, value))
+	}
+
+	db := mustOpenWith(t, dir, 64)
+	for i := 1; i <= 4; i++ {
+		put(db, i)
+	}
+	mustClose(t, db)
+	wantFiles(t, dir, puts[0:3], puts[3:4])
+
+	// File 2 has room for two more records.
+	db = mustOpenWith(t, dir, 64)
+	for i := 5; i <= 7; i++ {
+		put(db, i)
+	}
+	mustClose(t, db)
+	wantFiles(t, dir, puts[0:3], puts[3:6], puts[6:7])
+
+	// A newest file that is already over a smaller limit takes no more.
+	db = mustOpenWith(t, dir, 20)
+	put(db, 8)
+	mustClose(t, db)
+	wantFiles(t, dir, puts[0:3], puts[3:6], puts[6:7], puts[7:8])
+}
+
+func TestMaxFileSizeDefaultsAndLimits(t *testing.T) {
+	if minikv.DefaultMaxFileSize != 64<<20 {
+		t.Errorf("DefaultMaxFileSize = %d, want 64 MiB", minikv.DefaultMaxFileSize)
+	}
+
+	// nil options and a zero MaxFileSize both mean the default, which a
+	// megabyte of records does not reach.
+	for _, options := range []*minikv.Options{nil, {}} {
+		dir := t.TempDir()
+		db, err := minikv.Open(dir, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := strings.Repeat("x", 100_000)
+		for i := 0; i < 10; i++ {
+			mustPut(t, db, fmt.Sprintf("k%d", i), value)
+		}
+		mustClose(t, db)
+		if got := dirNames(t, dir); !slices.Equal(got, []string{fileName(1)}) {
+			t.Errorf("options %v: the store directory holds %q, want one data file", options, got)
+		}
+	}
+
+	dir := filepath.Join(t.TempDir(), "store")
+	db, err := minikv.Open(dir, &minikv.Options{MaxFileSize: -1})
+	if err == nil {
+		db.Close()
+		t.Fatal("Open succeeded with a negative MaxFileSize")
+	}
+	if !strings.Contains(err.Error(), "MaxFileSize") {
+		t.Errorf("error %q does not mention MaxFileSize", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("Open created the directory before refusing the options (Stat: %v)", err)
+	}
+}
+
+// Files left by a compaction or by hand: the numbers need not be
+// consecutive, and the store carries on from the highest.
+func TestOpenAcceptsGapsInTheNumbers(t *testing.T) {
+	dir := t.TempDir()
+	write := func(number int, records ...[]byte) {
+		t.Helper()
+		content := slices.Concat(append([][]byte{fileHeader}, records...)...)
+		if err := os.WriteFile(filepath.Join(dir, fileName(number)), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(2, rawRecord(0, "a", "from 2"), rawRecord(0, "b", "from 2"))
+	write(5, rawRecord(0, "a", "from 5"), rawRecord(1, "b", ""))
+	write(12, rawRecord(0, "c", "from 12"))
+
+	db := mustOpenWith(t, dir, 41)
+	wantState(t, db, map[string]string{"a": "from 5", "c": "from 12"})
+	mustPut(t, db, "d", "1") // takes file 12 to exactly 41 bytes
+	mustPut(t, db, "e", "2") // does not
+	mustClose(t, db)
+
+	want := []string{fileName(2), fileName(5), fileName(12), fileName(13)}
+	if got := dirNames(t, dir); !slices.Equal(got, want) {
+		t.Fatalf("the store directory holds %q, want %q", got, want)
+	}
+	wantRecords(t, filepath.Join(dir, fileName(12)), []record{putRecord("c", "from 12"), putRecord("d", "1")})
+	wantRecords(t, filepath.Join(dir, fileName(13)), []record{putRecord("e", "2")})
+}
+
+func TestOpenIgnoresFilesThatAreNotDataFiles(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpenWith(t, dir, 30)
+	mustPut(t, db, "k1", "v1")
+	mustPut(t, db, "k2", "v2")
+	mustClose(t, db)
+
+	strays := []string{
+		"notes.txt", "000001.hint", "000002.data.bak", "000003.data.tmp", ".data",
+		"3.data", "0000003.data", "000000.data", "-00001.data", "+00003.data", "00003a.data", "000003.DATA",
+	}
+	for _, name := range strays {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("not a data file"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := readDir(t, dir)
+	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	db = mustOpenWith(t, dir, 30)
+	wantState(t, db, map[string]string{"k1": "v1", "k2": "v2"})
+	mustPut(t, db, "k3", "v3")
+	mustClose(t, db)
+
+	for _, name := range append(strays, fileName(1), fileName(2)) {
+		if !bytes.Equal(mustReadFile(t, filepath.Join(dir, name)), before[name]) {
+			t.Errorf("%s was changed", name)
+		}
+	}
+	wantRecords(t, filepath.Join(dir, fileName(3)), []record{putRecord("k3", "v3")})
+}
+
+// threeFiles writes a store of three data files with three, three and two
+// records, and returns its directory and the records.
+func threeFiles(t *testing.T) (dir string, records []record) {
+	t.Helper()
+	dir = t.TempDir()
+	db := mustOpenWith(t, dir, 64)
+	records = []record{
+		putRecord("k1", "v1"), putRecord("k2", "v2"), putRecord("k3", "v3"),
+		putRecord("k1", "v4"), tombstone("k2"), putRecord("k4", "v5"),
+		putRecord("k5", "v6"), tombstone("k3"),
+	}
+	for _, r := range records {
+		if r.tombstone {
+			mustDelete(t, db, string(r.key))
+		} else {
+			mustPut(t, db, string(r.key), string(r.value))
+		}
+	}
+	mustClose(t, db)
+	// The second file's tombstone is two bytes shorter than a put.
+	wantFiles(t, dir, records[0:3], records[3:6], records[6:8])
+	return dir, records
+}
+
+// Only the newest file can end in a torn write. An older file that is cut
+// short or damaged, even in its last record, makes Open fail.
+func TestOpenFailsOnDamageInAnOlderFile(t *testing.T) {
+	tests := []struct {
+		name   string
+		file   int
+		damage func(content []byte) []byte
+		want   string // must appear in the error
+	}{
+		{"last byte missing", 1, func(c []byte) []byte { return c[:len(c)-1] }, "offset 39"},
+		{"last record cut in its header", 2, func(c []byte) []byte { return c[:5+17+15+4] }, "offset 37"},
+		{"last record fails its checksum", 1, func(c []byte) []byte { c[len(c)-1] ^= 1; return c }, "offset 39"},
+		{"first record fails its checksum", 2, func(c []byte) []byte { c[5+13] ^= 1; return c }, "offset 5:"},
+		{"only a header", 1, func(c []byte) []byte { return c[:5] }, ""},
+		{"empty", 2, func(c []byte) []byte { return nil }, "file header"},
+		{"header cut short", 1, func(c []byte) []byte { return c[:3] }, "file header"},
+		{"wrong magic", 2, func(c []byte) []byte { c[0] = 'X'; return c }, "magic"},
+		{"unknown version", 1, func(c []byte) []byte { c[4] = 2; return c }, "version 2"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir, records := threeFiles(t)
+			path := filepath.Join(dir, fileName(test.file))
+			if err := os.WriteFile(path, test.damage(mustReadFile(t, path)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before := readDir(t, dir)
+
+			db, err := minikv.Open(dir, nil)
+			if test.name == "only a header" {
+				// Not damage: the file is whole, it just has no records.
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				wantState(t, db, replayRecords(records[3:]))
+				mustClose(t, db)
+				wantDirUnchanged(t, dir, before)
+				return
+			}
+			if err == nil {
+				db.Close()
+				t.Fatal("Open succeeded")
+			}
+			for _, want := range []string{path, test.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not mention %q", err, want)
+				}
+			}
+			wantDirUnchanged(t, dir, before)
+		})
+	}
+}
+
+// TestTornWriteInNewestOfSeveralFiles cuts the newest of three files at
+// every length. The store must open with the records of the older files
+// and the complete ones of the newest, and leave the older files alone.
+func TestTornWriteInNewestOfSeveralFiles(t *testing.T) {
+	source, records := threeFiles(t)
+	files := readDir(t, source)
+	newest := files[fileName(3)]
+	starts := []int{5, 5 + 17, len(newest)} // of the two records in the newest file
+
+	for length := 0; length <= len(newest); length++ {
+		complete := 0
+		for complete < 2 && starts[complete+1] <= length {
+			complete++
+		}
+		want := replayRecords(records[:6+complete])
+
+		dir := t.TempDir()
+		for name, content := range files {
+			if name == fileName(3) {
+				content = content[:length]
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		db, err := minikv.Open(dir, &minikv.Options{MaxFileSize: 64})
+		if err != nil {
+			t.Fatalf("cut at %d bytes: Open: %v", length, err)
+		}
+		wantState(t, db, want)
+		wantFiles(t, dir, records[0:3], records[3:6], records[6:6+complete])
+
+		mustPut(t, db, "k9", "v9")
+		mustClose(t, db)
+		want["k9"] = "v9"
+		db = mustOpenWith(t, dir, 64)
+		wantState(t, db, want)
+		mustClose(t, db)
+		wantFiles(t, dir, records[0:3], records[3:6], append(slices.Clone(records[6:6+complete]), putRecord("k9", "v9")))
+		for _, name := range []string{fileName(1), fileName(2)} {
+			if !bytes.Equal(mustReadFile(t, filepath.Join(dir, name)), files[name]) {
+				t.Fatalf("cut at %d bytes: %s changed", length, name)
+			}
+		}
+	}
+}
+
+// TestAgainstMapAcrossFiles runs the model test with a limit that spreads
+// the records over many files, closing and reopening at random moments,
+// then checks that the files together hold exactly the puts and deletes
+// that were made, in order.
+func TestAgainstMapAcrossFiles(t *testing.T) {
+	const limit = 4000
+	dir := t.TempDir()
+	reopen := func(db *minikv.DB) *minikv.DB {
+		t.Helper()
+		mustClose(t, db)
+		return mustOpenWith(t, dir, limit)
+	}
+
+	db, writes := runAgainstMap(t, mustOpenWith(t, dir, limit), reopen)
+	mustClose(t, db)
+
+	got, files := allRecords(t, dir)
+	if files < 100 {
+		t.Fatalf("the store has only %d data files", files)
+	}
+	if len(got) != len(writes) {
+		t.Fatalf("the data files hold %d records, want %d", len(got), len(writes))
+	}
+	for i := range writes {
+		if !bytes.Equal(got[i].key, writes[i].key) || !bytes.Equal(got[i].value, writes[i].value) || got[i].tombstone != writes[i].tombstone {
+			t.Fatalf("record %d is %v, want %v", i, got[i], writes[i])
+		}
+	}
+	for _, name := range dirNames(t, dir) {
+		if size := len(mustReadFile(t, filepath.Join(dir, name))); size > limit {
+			t.Fatalf("%s is %d bytes, over the limit of %d", name, size, limit)
+		}
+	}
+}
