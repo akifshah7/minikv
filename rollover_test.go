@@ -2,6 +2,7 @@ package minikv_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -642,4 +643,174 @@ func TestAgainstMapAcrossFiles(t *testing.T) {
 			t.Fatalf("%s is %d bytes, over the limit of %d", name, size, limit)
 		}
 	}
+}
+
+// wantFullFileAndStartedFile checks that dir holds 000001.data with the
+// records k1 and k2 and its hint file, and 000002.data with exactly the
+// bytes of started, which are those of a file that has no record yet.
+func wantFullFileAndStartedFile(t *testing.T, dir string, started []byte) {
+	t.Helper()
+	if got, want := dirNames(t, dir), []string{fileName(1), hintName(1), fileName(2)}; !slices.Equal(got, want) {
+		t.Fatalf("the store directory holds %q, want %q", got, want)
+	}
+	wantRecords(t, filepath.Join(dir, fileName(1)), []record{putRecord("k1", "v1"), putRecord("k2", "v2")})
+	wantHint(t, dir, 1)
+	if got := mustReadFile(t, filepath.Join(dir, fileName(2))); !bytes.Equal(got, started) {
+		t.Fatalf("%s holds % x, want % x", fileName(2), got, started)
+	}
+}
+
+// When the header of the next data file cannot be written, as on a disk
+// that is full, the write that needed the file fails and the store holds
+// what it held. The file stays, as the newest and without a header or with
+// a part of one, and the next write completes it and goes there: it does
+// not fail because the file exists, and no third file is started. A store
+// that is open for reading only next to it follows all of that.
+func TestHeaderOfTheNextDataFileThatCannotBeWritten(t *testing.T) {
+	header := []byte("MKVD\x01")
+	full := errors.New("the disk is full, says the test")
+	for written := 0; written <= len(header); written++ {
+		for _, stuck := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d bytes written, stuck %v", written, stuck), func(t *testing.T) {
+				dir := t.TempDir()
+				db := mustOpenWith(t, dir, 39) // two records of 17 bytes
+				mustPut(t, db, "k1", "v1")
+				mustPut(t, db, "k2", "v2")
+				want := map[string]string{"k1": "v1", "k2": "v2"}
+				reader := mustOpenReadOnly(t, dir)
+				defer reader.Close()
+
+				// What the write of the header leaves in the file when
+				// it cannot be taken out again.
+				var left []byte
+				if stuck {
+					left = header[:written]
+				}
+				db.FailHeaders(func() *minikv.AppendFault {
+					return &minikv.AppendFault{Err: full, Written: written, Stuck: stuck}
+				})
+				for try := 1; try <= 3; try++ {
+					if len(left) == len(header) && try > 1 {
+						// The header is whole and in the file.
+						break
+					}
+					if err := db.Put([]byte("k3"), []byte("v3")); !errors.Is(err, full) {
+						t.Fatalf("try %d: Put returned the error %v, want the one of the write of the header", try, err)
+					}
+					wantFullFileAndStartedFile(t, dir, left)
+					wantState(t, db, want)
+					wantState(t, reader, want)
+					if v, err := db.Verify(); err != nil || len(v.Damage) != 0 || v.Files != 2 || v.Records != 2 {
+						t.Fatalf("try %d: Verify returned %+v and the error %v, want 2 good records in 2 files", try, v, err)
+					}
+				}
+				wantFreshReader(t, dir, want)
+
+				db.FailHeaders(nil)
+				mustPut(t, db, "k3", "v3")
+				mustDelete(t, db, "k1")
+				want = map[string]string{"k2": "v2", "k3": "v3"}
+				wantState(t, db, want)
+				wantState(t, reader, want)
+				mustClose(t, db)
+				wantFiles(t, dir,
+					[]record{putRecord("k1", "v1"), putRecord("k2", "v2")},
+					[]record{putRecord("k3", "v3"), tombstone("k1")})
+				wantOpens(t, dir, want)
+			})
+		}
+	}
+}
+
+// A store that is closed while the newest data file has no header, or a
+// part of one, opens again as the store it was, and Open completes the
+// header.
+func TestReopenWithTheHeaderOfTheNewestFileMissing(t *testing.T) {
+	full := errors.New("the disk is full, says the test")
+	for _, test := range []struct {
+		name  string
+		fault minikv.AppendFault
+		left  string
+	}{
+		{"no byte of it", minikv.AppendFault{Err: full, Written: 3}, ""},
+		{"two bytes of it", minikv.AppendFault{Err: full, Written: 2, Stuck: true}, "MK"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db := mustOpenWith(t, dir, 39)
+			mustPut(t, db, "k1", "v1")
+			mustPut(t, db, "k2", "v2")
+			db.FailHeaders(func() *minikv.AppendFault { return &test.fault })
+			if err := db.Write(batchOf(putRecord("k3", "v3"), tombstone("k1"))); !errors.Is(err, full) {
+				t.Fatalf("Write returned the error %v, want the one of the write of the header", err)
+			}
+			mustClose(t, db)
+			wantFullFileAndStartedFile(t, dir, []byte(test.left))
+
+			db = mustOpenWith(t, dir, 39)
+			wantState(t, db, map[string]string{"k1": "v1", "k2": "v2"})
+			mustWrite(t, db, putRecord("k3", "v3"), tombstone("k1"))
+			mustClose(t, db)
+			wantFiles(t, dir,
+				[]record{putRecord("k1", "v1"), putRecord("k2", "v2")},
+				asBatch(putRecord("k3", "v3"), tombstone("k1")))
+			wantOpens(t, dir, map[string]string{"k2": "v2", "k3": "v3"})
+		})
+	}
+}
+
+// Once the next data file is in the directory, the one before it takes no
+// more records, also when the header of the new one could not be written
+// and a later record would still fit into the old one. A store that is
+// open for reading only takes the new file to mean that the old one is
+// complete, and would not see such a record.
+func TestNoRecordGoesToAFullFileAfterTheNextWasStarted(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpenWith(t, dir, 60) // 5 + 17 + 17, and 21 to spare
+	mustPut(t, db, "k1", "v1")
+	mustPut(t, db, "k2", "v2")
+	reader := mustOpenReadOnly(t, dir)
+	defer reader.Close()
+
+	full := errors.New("the disk is full, says the test")
+	db.FailHeaders(func() *minikv.AppendFault { return &minikv.AppendFault{Err: full} })
+	if err := db.Put([]byte("k3"), []byte("a value of 22 bytes...")); !errors.Is(err, full) { // 37 bytes
+		t.Fatalf("Put returned the error %v, want the one of the write of the header", err)
+	}
+	wantState(t, reader, map[string]string{"k1": "v1", "k2": "v2"})
+
+	db.FailHeaders(nil)
+	mustPut(t, db, "k4", "v4") // 17 bytes
+	want := map[string]string{"k1": "v1", "k2": "v2", "k4": "v4"}
+	wantState(t, db, want)
+	wantState(t, reader, want)
+	mustClose(t, db)
+	wantFiles(t, dir,
+		[]record{putRecord("k1", "v1"), putRecord("k2", "v2")},
+		[]record{putRecord("k4", "v4")})
+}
+
+// A merge while the newest data file has no header leaves that file as it
+// is, and the next write completes it.
+func TestMergeWithTheHeaderOfTheNewestFileMissing(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpenWith(t, dir, 39)
+	mustPut(t, db, "k1", "v1")
+	mustPut(t, db, "k1", "v2") // the first one can go
+	full := errors.New("the disk is full, says the test")
+	db.FailHeaders(func() *minikv.AppendFault { return &minikv.AppendFault{Err: full} })
+	if err := db.Put([]byte("k2"), []byte("v2")); !errors.Is(err, full) {
+		t.Fatalf("Put returned the error %v, want the one of the write of the header", err)
+	}
+	mustMerge(t, db)
+	wantState(t, db, map[string]string{"k1": "v2"})
+	if got := mustReadFile(t, filepath.Join(dir, fileName(2))); len(got) != 0 {
+		t.Fatalf("%s holds % x after the merge, want nothing", fileName(2), got)
+	}
+
+	db.FailHeaders(nil)
+	mustPut(t, db, "k2", "v2")
+	mustClose(t, db)
+	wantFiles(t, dir, []record{putRecord("k1", "v2")}, []record{putRecord("k2", "v2")})
+	wantOpens(t, dir, map[string]string{"k1": "v2", "k2": "v2"})
 }

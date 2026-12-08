@@ -245,9 +245,11 @@ func (db *DB) verifyFile(number int) (bad []damage, records int64, live int, err
 			return nil, 0, 0, fmt.Errorf("minikv: %w", err)
 		}
 		limit = info.Size()
-	} else if limit == 0 {
-		// A store that is open for reading only, before the writer has
-		// written the header of its first file.
+	} else if limit < int64(fileHeaderSize) {
+		// The header of the newest file is not written yet: in a store
+		// that is open for reading only, the writer has not got to it,
+		// and in one that writes, the write of it failed and is tried
+		// again with the next record. There is no record to check.
 		return nil, 0, 0, nil
 	} else if db.active.stopped != nil {
 		// What a write that failed left behind is not a part of the

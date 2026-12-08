@@ -14,7 +14,7 @@ import (
 const (
 	batchStarted  = "batch started: put and delete are kept until write, cancel drops them\n"
 	noBatch       = "no batch started: batch starts one\n"
-	batchSuffix   = "; in a batch the commands are: put <key> <value>, delete <key>, write, cancel, get <key>, keys, verify\n"
+	batchSuffix   = "; in a batch the commands are: put <key> <value>, delete <key>, write, cancel, get <key>, keys, verify, help\n"
 	alreadyBatch  = "a batch is already started: write writes it, cancel drops it\n"
 	keptInWriteOf = "; nothing was written and the batch is kept: write tries again, cancel drops it\n"
 )
@@ -102,7 +102,7 @@ func TestBatchPrompt(t *testing.T) {
 	if got != want {
 		t.Errorf(" got %q\nwant %q", got, want)
 	}
-	if !strings.Contains(memoryBanner, ", batch, verify. Ctrl-D to quit.") {
+	if !strings.Contains(memoryBanner, ", batch, verify, help. Ctrl-D to quit.") {
 		t.Errorf("the banner %q does not name the command batch", memoryBanner)
 	}
 }

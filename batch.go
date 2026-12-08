@@ -103,7 +103,9 @@ func (b *Batch) finish() {
 //
 // In a store from Open, Write appends the records of the batch to the
 // newest data file with a single write and returns once the operating
-// system has them, as Put does with its one record. The records are marked
+// system has them, as Put does with its one record, and they are synced to
+// disk as that one is, see Options.Sync: with SyncAlways once for the whole
+// batch, before Write returns. The records are marked
 // as a batch, and the last one as its end. Open takes a batch at the end of
 // the newest file whose last record is missing, incomplete or fails its
 // checksum for a write that was cut short, and removes all of it from the

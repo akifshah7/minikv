@@ -64,7 +64,7 @@ func TestVerifyWithoutFiles(t *testing.T) {
 		t.Errorf(" got %q\nwant %q", got, want)
 	}
 	for _, text := range []string{memoryBanner, readOnlyBanner("data", 0)} {
-		if !strings.Contains(text, ", verify. Ctrl-D to quit.") {
+		if !strings.Contains(text, ", verify, help. Ctrl-D to quit.") {
 			t.Errorf("the banner %q does not name the command verify", text)
 		}
 	}

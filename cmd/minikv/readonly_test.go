@@ -83,7 +83,7 @@ func TestReadOnlyBanner(t *testing.T) {
 		t.Fatalf("exit status %d, stderr %q", status, errOut.String())
 	}
 	want := "minikv: store in " + dir + ", 2 keys, open for reading only. It shows what another shell or program writes.\n" +
-		"Commands: get <key>, keys, verify. Ctrl-D to quit.\n> 1\n> \n"
+		"Commands: get <key>, keys, verify, help. Ctrl-D to quit.\n> 1\n> \n"
 	if got := out.String(); got != want {
 		t.Errorf("\n got %q\nwant %q", got, want)
 	}

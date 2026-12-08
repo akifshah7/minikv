@@ -185,9 +185,12 @@ func TestBadArguments(t *testing.T) {
 }
 
 func TestHelpFlag(t *testing.T) {
-	stdout, stderr, status := runMain(t, "put a 1\n", "-h")
-	if status != 0 || stdout != "" || stderr != usage {
-		t.Errorf("minikv -h: exit status %d, stdout %q, stderr %q; want 0 and only the usage text on stderr", status, stdout, stderr)
+	want := "minikv 1.0.0\n" + usage + "\nThe commands of the shell, one on a line:\n" + help
+	for _, flag := range []string{"-h", "-help", "--help"} {
+		stdout, stderr, status := runMain(t, "put a 1\n", flag)
+		if status != 0 || stdout != "" || stderr != want {
+			t.Errorf("minikv %s: exit status %d, stdout %q, stderr %q; want 0 and the version, the usage text and the commands on stderr", flag, status, stdout, stderr)
+		}
 	}
 }
 

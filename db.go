@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 )
 
 // maxOpenReaders is how many of the older data files a store keeps open for
@@ -55,6 +57,30 @@ type DB struct {
 	// from Open to Close.
 	lock   *dirLock
 	closed bool
+	// syncMode says when the records in the newest data file are synced
+	// to disk. With SyncInterval a second goroutine does it, which runs
+	// from Open to Close: see sync.go.
+	syncMode SyncMode
+	// syncMu is held for every sync of the newest data file, and while
+	// active is changed and the file that it was is closed, so that the
+	// goroutine that syncs in the background never has a file that is
+	// closed under it. It also guards failSync.
+	syncMu sync.Mutex
+	// unsynced says that records were appended since the last sync began,
+	// in a store with SyncInterval.
+	unsynced atomic.Bool
+	// syncErr is nil until a sync of the newest data file fails. It is
+	// then the error of every later write.
+	syncErr atomic.Pointer[error]
+	// stopSync is closed to end the goroutine that syncs in the
+	// background, which closes syncStopped when it is gone. Both are nil
+	// when there is no such goroutine.
+	stopSync    chan struct{}
+	syncStopped chan struct{}
+	// failSync is nil, except in tests. It is called before every sync of
+	// the newest data file, and makes the sync fail with the error it
+	// returns, if that is not nil.
+	failSync func() error
 	// readOnly says that the store was opened for reading only: it holds
 	// no lock, writes nothing, and follows what another program writes.
 	// active is then open for reading, and its size is how far it has
@@ -70,6 +96,10 @@ type DB struct {
 	// append to a data file with what is about to be written, and makes
 	// the append fail in the way it returns, if that is not nil.
 	failAppend func(record []byte) *appendFault
+	// failHeader is nil, except in tests. It is called before the header
+	// of a data file that a rollover started is written, and makes that
+	// write fail in the way it returns, if that is not nil.
+	failHeader func() *appendFault
 }
 
 // New returns an empty store that lives in memory only.
@@ -130,9 +160,17 @@ func New() *DB {
 // each Get, Keys or Scan, also what it wrote after this Open, and of a
 // batch it shows all or nothing. See Options.ReadOnly.
 //
+// What Put, Delete and Write wrote is synced to disk once a second, in the
+// background, unless Options.Sync asks for a sync before each of them
+// returns or for none. The background sync runs until Close.
+//
 // Call Close when done with the store.
 func Open(dir string, options *Options) (*DB, error) {
 	maxFileSize, err := options.maxFileSize()
+	if err != nil {
+		return nil, err
+	}
+	syncMode, err := options.syncMode()
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +190,8 @@ func Open(dir string, options *Options) (*DB, error) {
 		return nil, err
 	}
 	db.lock = lock
+	db.syncMode = syncMode
+	db.startBackgroundSync()
 	return db, nil
 }
 
@@ -229,10 +269,13 @@ func (db *DB) loadOlderDataFiles(numbers []int) (fresh []*hintWriter, err error)
 	return fresh, nil
 }
 
-// Close syncs the newest data file to disk, closes every data file and
-// gives up the lock on the directory, so that the store can be opened
-// again. The store must not be used afterwards: Put, Get and Delete then
-// fail. Closing a store from New does nothing.
+// Close syncs the newest data file to disk in every sync mode, closes every
+// data file and gives up the lock on the directory, so that the store can
+// be opened again. It also ends the background sync of a store with
+// SyncInterval. If a sync has failed since Open, Close returns its error:
+// what was written before it may not be on disk. The store must not be
+// used afterwards: Put, Get and Delete then fail. Closing a store from New
+// does nothing.
 func (db *DB) Close() error {
 	if db.active == nil {
 		return nil
@@ -250,7 +293,15 @@ func (db *DB) Close() error {
 		}
 		return nil
 	}
-	err := db.active.close()
+	db.stopBackgroundSync()
+	db.syncMu.Lock()
+	// If a sync failed before, this is its error, also when it failed in
+	// the background and no write has returned it yet.
+	err := db.syncNewestLocked()
+	if closeErr := db.active.f.Close(); err == nil && closeErr != nil {
+		err = fmt.Errorf("minikv: %w", closeErr)
+	}
+	db.syncMu.Unlock()
 	// Last, so that the next Open finds the data file synced and closed.
 	db.lock.release()
 	return err
@@ -276,12 +327,19 @@ func (db *DB) closeReaders() {
 //
 // If the write fails, the file is left as it was before. If it cannot be,
 // the store takes no more writes; see dataFile.append.
+//
+// With SyncAlways the record is synced to disk before appendRecord returns.
+// If that fails, the record is taken out of the file again, and the store
+// takes no more writes; see syncNewestLocked.
 func (db *DB) appendRecord(record []byte) (file int, offset int64, err error) {
 	if db.closed {
 		return 0, 0, fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
 	}
 	if db.readOnly {
 		return 0, 0, ErrReadOnly
+	}
+	if err := db.syncFailure(); err != nil {
+		return 0, 0, err
 	}
 	// Before the next file is started: the file that was stopped has to
 	// stay the newest, because only the newest file is repaired by Open.
@@ -296,12 +354,34 @@ func (db *DB) appendRecord(record []byte) (file int, offset int64, err error) {
 			return 0, 0, err
 		}
 	}
+	if !db.active.hasHeader() {
+		// An earlier write started this file and could not write its
+		// header. The file is the newest all the same, so the header is
+		// tried again here, and no other file is started.
+		if err := db.writeNewestHeader(); err != nil {
+			return 0, 0, err
+		}
+	}
 	var fault *appendFault
 	if db.failAppend != nil {
 		fault = db.failAppend(record)
 	}
 	offset, err = db.active.append(record, fault)
-	return db.active.number, offset, err
+	if err != nil {
+		return 0, 0, err
+	}
+	switch db.syncMode {
+	case SyncAlways:
+		if err := db.syncNewest(); err != nil {
+			// The caller is told that the write failed, so the record
+			// must not be there for the next Open to find.
+			db.active.takeBack(offset)
+			return 0, 0, err
+		}
+	case SyncInterval:
+		db.unsynced.Store(true)
+	}
+	return db.active.number, offset, nil
 }
 
 // reader returns the data file with the given number, open for reading.
@@ -361,26 +441,59 @@ func readRecord(f *os.File, key []byte, l location, buf []byte) (record, value [
 }
 
 // rollover syncs and closes the newest data file, starts the next one, and
-// writes the hint file of the one it closed.
+// writes the hint file of the one it closed. It syncs in every sync mode: a
+// file that is not the newest is never synced again.
+//
+// Once the next file is in the directory, it is the newest, also when its
+// header cannot be written: rollover then returns the error, and the next
+// write tries the header again. The file is not removed, and the one that
+// was closed takes no more records, because a store that is open for
+// reading only may have seen the new file by then, and takes that to mean
+// that the one before it is complete.
 func (db *DB) rollover() error {
-	if err := db.active.sync(); err != nil {
-		return err
-	}
-	next, err := createDataFile(db.dir, db.active.number+1)
+	old, err := db.startNextDataFile()
 	if err != nil {
 		return err
 	}
-	old := db.active
-	db.active = next
-	if err := old.f.Close(); err != nil {
-		return fmt.Errorf("minikv: %w", err)
-	}
+	headerErr := db.writeNewestHeader()
 	// The hint file comes after the next data file exists, so that the
 	// newest data file, which still grows, never has one. A store works
 	// the same without a hint file, so failing to write it does not fail
 	// the Put or Delete that caused the rollover.
-	_ = writeHintFile(db.dir, old.number)
-	return nil
+	_ = writeHintFile(db.dir, old)
+	return headerErr
+}
+
+// writeNewestHeader writes the header of the newest data file, which has
+// none yet.
+func (db *DB) writeNewestHeader() error {
+	var fault *appendFault
+	if db.failHeader != nil {
+		fault = db.failHeader()
+	}
+	return db.active.writeHeader(fault)
+}
+
+// startNextDataFile syncs and closes the newest data file and makes a new
+// one with the next number the newest. That one is empty: its header is
+// still to be written. It returns the number of the file that it closed.
+func (db *DB) startNextDataFile() (old int, err error) {
+	// The background sync must not come upon a file that is closed.
+	db.syncMu.Lock()
+	defer db.syncMu.Unlock()
+	if err := db.syncNewestLocked(); err != nil {
+		return 0, err
+	}
+	next, err := startDataFile(db.dir, db.active.number+1)
+	if err != nil {
+		return 0, err
+	}
+	closed := db.active
+	db.active = next
+	if err := closed.f.Close(); err != nil {
+		return 0, fmt.Errorf("minikv: %w", err)
+	}
+	return closed.number, nil
 }
 
 // Put stores value under key, replacing any value already there. The store
@@ -392,6 +505,12 @@ func (db *DB) rollover() error {
 // is taken out of the file again. Should that fail as well, the store takes
 // no more writes until it is closed and opened again, and Put, Delete and
 // Write return an error that says so. Open cuts such a record off.
+//
+// When the record is on disk, where a power loss cannot take it, is up to
+// Options.Sync: within about a second by default, and before Put returns
+// with SyncAlways. A sync that fails stops the store in the same way, and
+// with SyncAlways the Put that it was for fails and its record is taken out
+// of the file again.
 func (db *DB) Put(key, value []byte) error {
 	if db.active == nil {
 		db.values[string(key)] = bytes.Clone(value)
@@ -446,7 +565,8 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 //
 // In a store from Open, Delete first appends a tombstone record to the
 // newest data file and returns once the operating system has it. If that fails, Delete
-// returns the error and the key stays as it was, as with Put.
+// returns the error and the key stays as it was, as with Put. The record is
+// synced to disk as that of a Put is, see Options.Sync.
 func (db *DB) Delete(key []byte) error {
 	if db.active == nil {
 		delete(db.values, string(key))

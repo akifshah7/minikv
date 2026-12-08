@@ -116,17 +116,69 @@ type appendFault struct {
 // createDataFile creates the data file with the given number in dir, which
 // must not have one yet, and writes its header.
 func createDataFile(dir string, number int) (*dataFile, error) {
+	d, err := startDataFile(dir, number)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.writeHeader(nil); err != nil {
+		d.f.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// startDataFile creates the data file with the given number in dir, which
+// must not have one yet. The file is empty: its header is still to be
+// written, by writeHeader.
+func startDataFile(dir string, number int) (*dataFile, error) {
 	path := filepath.Join(dir, dataFileName(number))
 	// O_APPEND makes every write land at the end of the file.
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("minikv: %w", err)
 	}
-	if _, err := f.Write(fileHeader()); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("minikv: %w", err)
+	return &dataFile{f: f, number: number}, nil
+}
+
+// hasHeader reports whether the header of the file is written. It is not
+// in a file that was just started, and in one whose header could not be
+// written: size is then short of a header, and is what such a write left
+// in the file, which is nothing if it could be removed.
+func (d *dataFile) hasHeader() bool {
+	return d.size >= int64(fileHeaderSize)
+}
+
+// writeHeader writes the header of a file that has none yet. If the write
+// fails, it takes what it wrote out of the file again; the file is still
+// without its header then, and writeHeader can be called again.
+//
+// fault is nil, except in tests.
+func (d *dataFile) writeHeader(fault *appendFault) error {
+	if d.size > 0 {
+		// An earlier try left the first bytes of a header.
+		if err := d.f.Truncate(0); err != nil {
+			return fmt.Errorf("minikv: %w", err)
+		}
+		d.size = 0
 	}
-	return &dataFile{f: f, number: number, size: int64(fileHeaderSize)}, nil
+	header := fileHeader()
+	var n int
+	var err error
+	if fault == nil {
+		n, err = d.f.Write(header)
+	} else if n, err = d.f.Write(header[:fault.Written]); err == nil {
+		err = fault.Err
+	}
+	if err == nil {
+		d.size = int64(n)
+		return nil
+	}
+	if (fault == nil || !fault.Stuck) && d.f.Truncate(0) == nil {
+		n = 0
+	}
+	// A whole header that could not be removed is a header.
+	d.size = int64(n)
+	return fmt.Errorf("minikv: %w", err)
 }
 
 // openNewestDataFile opens the data file with the given number in dir,
@@ -299,19 +351,11 @@ func (d *dataFile) append(record []byte, fault *appendFault) (offset int64, err 
 	return 0, fmt.Errorf("minikv: %w", err)
 }
 
-// sync flushes the file to disk.
-func (d *dataFile) sync() error {
-	if err := d.f.Sync(); err != nil {
-		return fmt.Errorf("minikv: %w", err)
+// takeBack removes what the last append wrote at offset from the file
+// again, after a sync of it that failed. If it cannot be removed, it stays
+// where it is, and the next Open finds it.
+func (d *dataFile) takeBack(offset int64) {
+	if d.f.Truncate(offset) == nil {
+		d.size = offset
 	}
-	return nil
-}
-
-// close syncs the file to disk and closes it.
-func (d *dataFile) close() error {
-	syncErr := d.sync()
-	if err := d.f.Close(); err != nil {
-		return fmt.Errorf("minikv: %w", err)
-	}
-	return syncErr
 }

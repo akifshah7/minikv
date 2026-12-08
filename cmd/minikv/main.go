@@ -12,6 +12,8 @@ import (
 )
 
 const usage = `usage: minikv [-dir <path> [-max-file-size <bytes> | -read-only]]
+       minikv -version
+       minikv -h
   -dir <path>   keep the store in this directory, which is created if it
                 does not exist. Without -dir the store is in memory only
                 and nothing is saved.
@@ -24,7 +26,12 @@ const usage = `usage: minikv [-dir <path> [-max-file-size <bytes> | -read-only]]
                 store open, and shows what that one writes. put and
                 delete are refused. A directory with no store in it yet
                 is an empty store, until another one writes there.
+  -version      print the version of minikv and leave
+  -h            print this, with the commands of the shell, and leave
 `
+
+// versionLine is what -version prints, and what -h starts with.
+const versionLine = "minikv " + minikv.Version + "\n"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, isTerminal(os.Stdin)))
@@ -37,14 +44,28 @@ func main() {
 func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) int {
 	flags := flag.NewFlagSet("minikv", flag.ContinueOnError)
 	flags.SetOutput(errOut)
-	flags.Usage = func() { io.WriteString(errOut, usage) }
+	// Parse writes what is wrong with the arguments itself, and the text
+	// that follows it is written below.
+	flags.Usage = func() {}
 	dir := flags.String("dir", "", "")
 	maxFileSize := flags.Int64("max-file-size", minikv.DefaultMaxFileSize, "")
 	readOnly := flags.Bool("read-only", false, "")
+	version := flags.Bool("version", false, "")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		// Asked for, so with all of it. The usage text alone is what
+		// follows a wrong argument, and stays short for that.
+		io.WriteString(errOut, versionLine+usage+"\nThe commands of the shell, one on a line:\n"+help)
 		return 0
 	} else if err != nil {
+		io.WriteString(errOut, usage)
 		return 2
+	}
+	if *version {
+		if _, err := io.WriteString(out, versionLine); err != nil {
+			fmt.Fprintln(errOut, "minikv:", err)
+			return 1
+		}
+		return 0
 	}
 	given := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { given[f.Name] = true })

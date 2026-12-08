@@ -18,10 +18,26 @@ type Options struct {
 	// data: a store may be opened with a different one each time.
 	MaxFileSize int64
 
+	// Sync says when the records that Put, Delete and Write wrote are
+	// synced to disk, so that a power loss cannot take them: once a
+	// second in the background with SyncInterval, which is the zero value
+	// and the default, before each of them returns with SyncAlways, and
+	// when the operating system sees fit with SyncNever.
+	//
+	// In every mode a data file is synced when it is full and the next
+	// one is started, Close syncs the newest one, and Merge syncs it
+	// before it drops anything.
+	//
+	// A sync that fails stops the store: Put, Delete and Write return its
+	// error from then on, also when it failed in the background, and so
+	// does Close. Gets still work. The store has to be closed and opened
+	// again, and holds then what is in its files.
+	Sync SyncMode
+
 	// ReadOnly opens the store for reading only, next to a program that
 	// has it open for writing, or to none. Open then takes no lock,
 	// creates nothing and changes nothing in the directory, which must
-	// exist, and the other settings are not used. Put, Delete, Write and
+	// exist, and MaxFileSize and Sync are not used. Put, Delete, Write and
 	// Merge fail with ErrReadOnly. A directory that holds no store yet is
 	// an empty store, and shows what a program writes there later.
 	//

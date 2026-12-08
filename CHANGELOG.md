@@ -1,5 +1,221 @@
 # Changelog
 
+## 2026-12-08: end of the day, after 1.0.0
+
+The day began with a look through the code before 1.0, which named the weakest part, and went on, one request at a time, to the sync modes, the data file that blocked the store when its header could not be written, and the release. The three entries below this one are the changes; this entry closes the day and adds no code.
+
+### State at the end of the day
+
+- **minikv is 1.0.0**: `minikv.Version`, `minikv -version`, the title of the README and the entry below.
+- **Writes are synced.** `Options.Sync` is `SyncInterval` by default, a sync once a second in the background, or `SyncAlways`, or `SyncNever`. A sync that fails stops the store for writing until it is opened again. Before, nothing synced a `Put`, and nothing could be asked to.
+- **A data file whose header could not be written** is completed by the next write. Before, every write that needed a new file failed with `file exists` until the store was opened again.
+- **The shell has `help`**, and `minikv -h` lists the commands as well as the flags.
+- **The README** has every flag, every command and every name that the library exports, and says what 1.0.0 does not do. Tests hold it to the code.
+- **The format on disk is what it was.**
+- **Nothing is committed and there is no tag**, by request: the whole day is in the working tree, on top of `5e93cfc`.
+
+### Decided
+
+In the order in which they came up.
+
+- **The weakest part was what a power loss does**, and the sync option was the thing to do about it; the store being for one goroutine came second and stays.
+- **No change to the format before 1.0.** That leaves out the checksum over the record header and the number for each batch.
+- **A sync that fails stops the store.** Agreed after it was built.
+- **The data file that could not get its header stays**, as the newest, and is not removed. Agreed after it was built: a store that is open for reading only may have seen it.
+- **The section "What 1.0.0 does not do" stays in the README.**
+- **The items of `FEATURES.md` that are not ticked wait until after 1.0.** They were listed, 117 of them then.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 255 tests, 23 more than at the end of the last round, in about 70 s. One more run without the race detector passes too, in about 41 s, with no test skipped. Nothing failed, so nothing needed fixing.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- `FuzzOpen` ran for 20 s, 33,000 files, and `FuzzOpenHint` for 15 s, 3,150 hint files, with `-fuzzminimizetime 1s`. Neither found anything. Every store they open now has a background sync.
+- Over the day, 31 changes were made to the finished code one at a time to see that a test fails for each: 22 for the sync modes, 6 for the header of the next data file and 3 for the release. One passed every test at first, rollover without its lock, and got a test.
+- No benchmark was run: every number in the entries below is from a program that timed itself, by hand.
+- `TMPDIR` pointed into `scratch/`, and `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` into `bin/`, but for the first two commands of the day, as the entry on the sync modes says. `scratch/` and `bin/` were not there at the start of the day and are removed again.
+
+### Found
+
+Things that came up during the day and are not dealt with. All are in `FEATURES.md` now, as new items or in the notes of the items they belong to.
+
+- **Several goroutines on one store end the program**, also when all of them only read: eight that only call `Get` on a store of 28 data files died with `concurrent map read and map write` in two runs of three. The type says that a store is for one goroutine; this is what happens otherwise.
+- **A store that `Open` refuses cannot be checked.** `Verify` needs an open store, and a read-only `Open` fails where `Open` fails. Seen with 4 KiB of zeros at the end of the newest file and with a 4 KiB block of zeros in its middle, both of which a power loss can leave: `Open` names the offset, and cutting the file by hand is the only way on.
+- **A store that is dropped without `Close`** keeps its background sync, its files and its lock for as long as the program runs. From reading the code.
+- **The race detector does not see a missing lock** where two goroutines also meet at an atomic value.
+- **The library cannot be asked whether a store is open for reading only**; the shell writes an empty batch to find out, now for `help` too.
+- **Not tried:** a data file that cannot be created at rollover; a run of several seconds with background syncs between the writes; an `Open` of an empty directory that cannot write its first header.
+- **The banner of the shell does not show the version.**
+
+### Changed
+
+- `FEATURES.md`: 16 more items are ticked than at the start of the day, 8 that were open and 8 that are new: the sync modes with their tests, the header of the next data file, `help`, `-version` and the README. 13 new items are open, 123 in all, with what was found above and what the entries below left for later. The notes of the items on a tail of zeros, on concurrent readers, on Ctrl-C, on the benchmark of `Put` and on running the tests inside the repository say what this day added, and its first paragraph names `help`.
+
+## 2026-12-08: minikv 1.0.0
+
+The first release. Asked for: the version set to 1.0.0 everywhere it shows, and the README and the help of the shell finished, so that every command and the whole library are in them. No change to what the store does or to the format on disk.
+
+### The version
+
+- **minikv had no version anywhere**: not in the library, the shell, the README or `go.mod`. The only versions in the code are those of the format on disk, the byte `1` in the header of a data file and of a hint file, and they stay as they are.
+- **`minikv.Version`** (`version.go`) is the constant `"1.0.0"`, and the one place the number is written in the code.
+- **`minikv -version`** prints `minikv 1.0.0` and opens no store, and **`minikv -h`** starts with that line (`cmd/minikv/main.go`).
+- **`README.md`** has it in its title, and this entry is the release in the changelog. Tests hold the three to the constant.
+- Not done: the banner of the shell does not show the version, and nothing is committed or tagged.
+
+### The shell
+
+- **`help`** (`cmd/minikv/shell.go`) writes a line or two for each of the nine commands, `put`, `get`, `delete`, `keys`, `batch`, `write`, `cancel`, `verify` and `help`, and how to leave. In a shell with `-read-only` it adds that `put`, `delete` and `batch` are refused. It works in a batch. Before, `help` was answered as an unknown command.
+- **`minikv -h`** prints the version, the usage text and the list that `help` writes. The usage text has lines for `-version` and `-h`. After a wrong argument only the usage text follows the message, as before.
+- **The lists of commands** in the banners and in the answer to an unknown command end in `help`.
+
+### The README
+
+Written again from the one that was there, which said "so far" and had the shell and the library mixed.
+
+- **The shell:** a table of the five flags, the exit statuses, a table of the nine commands with what each answers, what `help` writes word for word, and the sessions that were there.
+- **The library:** a program that opens a store, and a row for each of the 40 names that the package exports, with its signature: the functions and methods, the fields of `Options`, `Verification` and `Damage`, the sync modes, the errors and the constants.
+- **What is in the directory**, with crashes, power loss, merging and damage in a paragraph each.
+- **What 1.0.0 does not do**: one goroutine at a time, every key in memory, no merge by itself, no shell command for `Merge` or `Scan`, no repair, no sync on demand, the lock only where there is `flock`.
+
+### Tests
+
+- `cmd/minikv/help_test.go`, 3 tests: `-version`; `help` on its own, with a word behind it, in a batch and in a shell that only reads; and every command known to the shell, with a line in `help`, in a list of the banner, and with a row in the README, every flag with a line in the usage text and a row in the README, and the README showing what `help` writes word for word.
+- `readme_test.go`, 2 tests: the exported names are read from the source files with `go/parser`, and the README must have a row for each and none for a name that is not there; the newest release in this file must be the version of the library.
+- The tests of `-h`, of the banners and of the unknown command were changed to the new texts.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 255 tests, 5 more than in the entry below, in about 70 s. One more run without the race detector passes too, in about 42 s, with no test skipped.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- Three changes were each made and the tests run; each failed a test and was taken out again: `help` taken out of the shell, the row of `DB.Scan` taken out of the README, and the version set to 1.0.1.
+- By hand, with the shell from `bin/`: `-version`, also with `-dir` on a directory that is not there, which it does not make; `-h`; `help` on its own, with a word behind it, in a batch and with `-read-only`; a wrong argument, which is followed by the usage text alone and ends with status 2. The program in the README was cut out of it, built and run twice: `colour is blue`.
+- `TMPDIR` pointed into `scratch/`, and `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` into `bin/`. Both directories are removed again.
+
+### Left for later
+
+- **`exit`** is still not a command: Ctrl-D leaves the shell. The shell still has no command for `Merge` or `Scan`.
+- **`DESIGN.md`** still describes the plan in places, as its item in `FEATURES.md` lists.
+- Everything in "What 1.0.0 does not do" in the README.
+- Nothing is committed, and there is no tag.
+
+## 2026-12-08: a data file whose header could not be written no longer blocks the store
+
+Asked for after the sync modes: the bug that the look through the code had found at rollover. When the write of the header of the next data file failed, as on a disk that is full, the file stayed in the directory, empty, and the store went on with the full file as its newest. Every later write that needed a new file then tried to create the same file and failed with `file exists`, also once there was room again, until the store was closed and opened.
+
+### Fixed
+
+- **The file that was started is the newest from then on, and the next write completes its header** (`db.go`, `datafile.go`). Rollover is now two steps: the next file is created and becomes the newest, then its header is written. If the header fails, the write that needed the file returns the error, as before. The next write finds a newest file without a header, writes the header, and then its record. It does not try to create the file again and does not start another.
+- **A part of a header that was written is taken out again**, and if that fails too, the next try removes it before it writes the header.
+- **The full file takes no more records** once the next one is in the directory, also when a later record is small enough to fit: before, such a record went to the full file, behind the back of a store that is open for reading only.
+- **`Verify`** does not read a newest file whose header is still to be written, and does not report a part of a header there as damage (`verify.go`).
+- **Tests** (`rollover_test.go`, 4 tests), through a function that the store calls before it writes such a header, which only tests set (`FailHeaders` in `export_test.go`).
+  - The header fails after 0 to 5 of its bytes, with those bytes taken out again and with them left in the file: the write fails three times running, the directory holds the full file, its hint file and the started file, the store and a reader next to it hold what they held, `Verify` finds nothing wrong; then the next write goes to the started file and the reader has it.
+  - The store closed with the header missing or two bytes of it there, and opened again.
+  - A record that would still fit into the full file goes to the new one, and the reader sees it.
+  - A merge with the header of the newest file missing.
+
+### Decided
+
+- **The file stays; it is not removed.** Removing it was the smaller change. But a store that is open for reading only looks for the next file with every read, and when it is there takes the file before it for complete and moves on. One that looked between the create and the remove would be left holding a file that is gone, and would miss whatever was then appended to the full file. Keeping the file, and never going back to the full one, is what that reader already relies on.
+- **The header is tried again with the next write**, not in the background and not by a call of its own.
+- **The hint file of the full file is written** also when the header of the next one fails. The full file is complete either way.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 250 tests, 4 more than in the entry below, in about 70 s. One more run without the race detector passes too, in about 42 s, with no test skipped. The four new tests ran 30 more times with the race detector.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- Six changes were each made to the finished code, one at a time, and the tests run; each failed a test and was taken out again: the next write not trying the header again; a second try writing behind what the first left; a failed header left in the file; no hint file when the header fails; `Verify` taking a part of a header for damage; and the other fix, removing the file and keeping the full one as the newest.
+- By hand, with a throwaway program in `scratch/` that is gone and a limit of zero on the size of files in place of a full disk: with three records in a full data file, two puts fail with `file too large` on `000002.data`; with the limit lifted the next two puts succeed at once, where every one failed with `file exists` before; a store that was open for reading only all along has the five keys, `Verify` finds five good records in two files, and the store opens again with five keys.
+- `TMPDIR` pointed into `scratch/`, and `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` into `bin/`. Both directories are removed again.
+
+### Left for later
+
+- **An `Open` of an empty directory that cannot write the header of the first data file** fails and leaves the empty file, which the next `Open` completes. From reading the code, not tried. An item in `FEATURES.md`, Stage 3.
+- **A file that cannot even be created** at rollover, for want of room for its name, fails the write as before, and the next write tries again. Not tested: nothing here makes a create fail.
+- Nothing is committed.
+
+## 2026-12-08: sync modes, a sync once a second by default
+
+A look through the code before 1.0 found that nothing synced a write: 20,000 puts and a batch made 20,003 write calls and no fsync, and a program could not ask for one short of `Close`, while `DESIGN.md` described a sync every second as the default. Asked for: the sync option as designed, a 1-second interval by default, with always and never. No change to the format on disk.
+
+### Added
+
+- **`Options.Sync`** (`sync.go`, `options.go`), a `SyncMode`: `SyncInterval`, which is the zero value and so the default, `SyncAlways` and `SyncNever`. Another value makes `Open` fail before it touches the directory.
+- **`SyncInterval`: a sync of the newest data file once a second, in the background**, if a record was appended since the last sync began. `Open` starts a goroutine for it and `Close` ends it. A store that is not written to is not synced. A power loss costs at most about the last second of writes.
+- **`SyncAlways`: a sync before `Put`, `Delete` and `Write` return**, one for each, so one for a whole batch.
+- **`SyncNever`: no sync for a write.** As before this change.
+- **In every mode** a data file is synced when it is full, before the next one is started, `Close` syncs, and `Merge` syncs before it drops anything. That was so before; they now go through one function (`syncNewestLocked`).
+- **A sync that fails stops the store** (`sync.go`). `Put`, `Delete` and `Write` return its error from then on, a `Merge` that has anything to drop does, and `Close` returns it; `Get`, `Keys` and `Scan` still work; closing the store and opening it again is the way out. With `SyncAlways` the write whose sync failed returns the error and its record is taken out of the file again, so the store holds what it held. In the background the writes have already returned, and stay.
+- **Tests** (`sync_test.go`, 14 tests). They see a sync through a function that the store calls before each one, which only tests set (`FailSyncs` in `export_test.go`), and make it fail through the same function.
+  - The syncs counted in each mode: one after each write with `SyncAlways`, with the whole write in the file by then; none but at rollover and `Close` with `SyncNever`, the one at rollover before the next file is there; with `SyncInterval` one after a write, none without a write, none by the write itself, none after `Close`, for no options, zero options and `SyncInterval`.
+  - A write during a background sync does not wait for it and gets a sync of its own. A write that needs the next data file does wait.
+  - The background sync, every 0.2 ms, while the store puts, deletes, writes batches, starts data files and merges, with the race detector.
+  - A sync that fails: with `SyncAlways` for `Put`, `Delete` and `Write`; in the background, also when only `Close` is left to report it; at rollover in each mode; in `Merge`. Each time the directory and the store are checked, that writes fail and reads work, and that the store opens again with what it should hold.
+- **Each of these makes a test fail**, 22 changes made to the finished code one at a time and taken out again: no options meaning `SyncNever`; `SyncAlways` without its sync, or with it before the write; the record of a failed sync left in the file; a failed sync that does not stop the store; writes that do not look whether one failed; a write that does not say that there is something to sync, or a sync that does not say that it synced, or says so after the sync and not before; `Close` that leaves the goroutine running, does not sync, or does not return the failed sync; rollover without the lock, or without its sync; the background sync without the lock, going on after it failed, running with `SyncNever`, or syncing when nothing was written; `SyncInterval` syncing every write itself; `Merge` syncing past a failed sync; any number taken for a sync mode; an interval of two seconds. One of them passed every test at first, rollover without the lock: the race detector does not see it, because the two goroutines also meet at an atomic value, and the sync has to fall into a few nanoseconds to fail. It got `TestRolloverWaitsForABackgroundSync`.
+
+### Decided
+
+Not asked about; each is easy to change.
+
+- **A failed sync stops the store, and is not tried again.** After a sync that failed, nothing says what is on disk of the writes since the one before, and the operating system may report the next sync as good without having written them. A store that went on could have a gap in the middle of a data file after a power loss, which `Open` refuses. This also changes the sync at rollover and the one in `Merge`: before, they returned the error and the call could be made again.
+- **A failed background sync is reported by the next write and by `Close`.** There is nothing else to report it through: the writes that it was for have returned.
+- **The interval is one second and cannot be set.** A variable holds it so that tests can shorten it.
+- **No lock for a write.** The background sync and the caller share one mutex, held for a sync and while the next data file is started. An append takes it only when it starts the next file, so writes go on during a sync. A record that is appended while a sync runs counts as not synced.
+- **No `Sync()`, no sync of the directory after a data file is created, no flag in the shell**: not asked for. The shell uses the default.
+- **A store that is open for reading only** ignores `Options.Sync`, as it ignores `MaxFileSize`, once it has checked that it is a sync mode.
+
+### Measured
+
+By hand, with a throwaway program in `scratch/` that is gone, load 0.7 to 1.0. Keys and values of 16 bytes into one data file, three runs each, and six of `Put` with `SyncInterval` and with `SyncNever`:
+
+| Mode | Written by | For each record |
+|---|---|---|
+| `SyncInterval` | `Put`, 200,000 | 1.9 to 2.1 µs |
+| `SyncNever` | `Put`, 200,000 | 1.7 to 2.3 µs |
+| `SyncAlways` | `Put`, 2,000 | 1.2 ms, about 820 a second |
+| `SyncAlways` | `Write`, batches of 100 | 15 to 16 µs |
+| `SyncInterval` | `Write`, batches of 100 | 0.65 to 0.78 µs |
+| `SyncNever` | `Write`, batches of 100 | 0.69 to 0.84 µs |
+
+`SyncInterval` and `SyncNever` do not differ: whichever ran first was the slower one. These runs take under half a second, so no background sync fell into them. A run of several seconds, with syncs between the writes, was not timed: at this rate it writes more than `scratch/` may hold.
+
+The fsync calls, counted with `strace`, the program ending without `Close`:
+
+| Mode | Writes | `write` calls | `fsync` calls |
+|---|---|---|---|
+| `SyncInterval` | 20,000 puts in five bursts over 4.0 s | 20,005 | 3 |
+| `SyncAlways` | 2,000 puts | 2,002 | 2,000 |
+| `SyncNever` | 20,000 puts | 20,002 | 0 |
+
+### Changed
+
+- `Close` returns the error of a sync before that of closing the file, where it returned that of the close first (`db.go`). A second `Close` still returns an error, now that of syncing a file that is closed.
+- `rollover` is in two parts, so that the lock is not held while the hint file is written (`db.go`). `dataFile` lost `sync` and `close` and has `takeBack` (`datafile.go`).
+- The existing tests now run with a background sync in every store they open, once a second. None needed a change.
+- `DESIGN.md` (Durability, as built and with what is not done; Merge, Batches, Shell, Repository layout, Open), `FEATURES.md` (Stage 3: the sync mode, the report of a failed background sync and the background sync ticked, with the two tests on counting syncs, and new items; the item of Stage 7 ticked; Stage 0 and 1 where they named the sync modes as missing) and `README.md` updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 246 tests, 14 more than at the end of the last round, in about 70 s. One more run without the race detector passes too, in about 42 s, with no test skipped.
+- The tests of the sync modes were run 40 and then 20 more times with the race detector. All passed.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- By hand, with the shell from `bin/`: a `put`, then 1.3 s of nothing, then the shell killed. `strace` shows one fsync, from the background, and the next shell has the key.
+- The fuzz tests were not run again beyond their saved inputs, and no benchmark was run.
+- The first two commands of the session, a build and a test run made before the sync modes were asked for, wrote to `/tmp` and to `~/.cache/go-build`: `TMPDIR`, `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` were not set. `/tmp` was left clean, and the build cache, which that run had created, was removed. From then on `TMPDIR` pointed into `scratch/` and the other three into `bin/`. `scratch/` and `bin/` were not there at the start of the session and are removed again; `scratch/` never held more than 10 MB.
+
+### Left for later
+
+All are items in `FEATURES.md`, Stage 3.
+
+- **`Sync()`.** With `SyncNever` a program still cannot ask for a sync short of `Close`.
+- **The directory is not synced after a data file is created.** With `SyncAlways`, the records in a data file that was just started are synced, but that the file is still in the directory after a power loss is left to the filesystem.
+- **A way back for a store that a failed sync stopped**, short of opening it again, and whether `Close` should try once more.
+- **With `SyncAlways`, a record whose sync failed and that cannot be taken out of the file again** stays, and the next `Open` has it although the write returned an error. Not tested.
+- **The fsync calls are not seen by a test**, only by hand. That needs the file interface.
+- **The interval cannot be set, and the shell has no flag for the mode.**
+- **Found in the look through the code and not changed:** when the write of the header of the next data file fails, as on a full disk, the empty file stays, and every later write that needs a new file fails with `file exists` until the store is opened again. Tried with a limit on the file size in place of a full disk.
+- Nothing is committed.
+
 ## 2026-12-08: end of the round on batches, readers and checking
 
 The round after the speed round. It began with batches and went on, one request at a time, to a store that is open for reading only next to a writer, a batch from the shell, and a check of every record. The five entries below this one are the changes; this entry closes the round and adds no code.

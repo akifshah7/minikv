@@ -1,5 +1,7 @@
 package minikv
 
+import "time"
+
 // AfterMergeStep makes Merge call f after every change that it makes to the
 // directory of the store once it has written the merged files, with a few
 // words that say what the change was, and after every sync, with
@@ -26,6 +28,53 @@ type AppendFault = appendFault
 // that write fail as f says if f does not return nil.
 func (db *DB) FailAppends(f func(record []byte) *AppendFault) {
 	db.failAppend = f
+}
+
+// FailHeaders makes the store call f before it writes the header of a data
+// file that it starts when the one before is full, and makes that write
+// fail as f says if f does not return nil.
+func (db *DB) FailHeaders(f func() *AppendFault) {
+	db.failHeader = f
+}
+
+// FailSyncs makes the store call f before every sync of its newest data
+// file, in whichever goroutine makes the sync, and makes that sync fail
+// with the error that f returns if it is not nil.
+func (db *DB) FailSyncs(f func() error) {
+	db.syncMu.Lock()
+	defer db.syncMu.Unlock()
+	db.failSync = f
+}
+
+// SetSyncInterval sets how often a store that is opened with SyncInterval
+// from now on syncs in the background, and returns the interval that was
+// set before.
+func SetSyncInterval(interval time.Duration) (old time.Duration) {
+	old, syncInterval = syncInterval, interval
+	return old
+}
+
+// Unsynced reports whether db has appended records that no sync has begun
+// for yet, once a sync that is under way is over. While it is false and
+// nothing is written, the store has no reason to sync in the background.
+func (db *DB) Unsynced() bool {
+	db.syncMu.Lock()
+	defer db.syncMu.Unlock()
+	return db.unsynced.Load()
+}
+
+// BackgroundSyncRuns reports whether the goroutine that syncs db in the
+// background is running.
+func (db *DB) BackgroundSyncRuns() bool {
+	if db.syncStopped == nil {
+		return false
+	}
+	select {
+	case <-db.syncStopped:
+		return false
+	default:
+		return true
+	}
 }
 
 // SetReadOnlyLoadStep makes every store that is open for reading only call

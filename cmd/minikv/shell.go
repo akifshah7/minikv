@@ -12,17 +12,39 @@ import (
 
 const (
 	prompt   = "> "
-	commands = "put <key> <value>, get <key>, delete <key>, keys, batch, verify"
+	commands = "put <key> <value>, get <key>, delete <key>, keys, batch, verify, help"
 
 	// In a batch, between the command batch and write or cancel.
 	batchPrompt   = "batch> "
-	batchCommands = "put <key> <value>, delete <key>, write, cancel, get <key>, keys, verify"
+	batchCommands = "put <key> <value>, delete <key>, write, cancel, get <key>, keys, verify, help"
 
 	// The second line of every banner.
 	commandsLine = "Commands: " + commands + ". Ctrl-D to quit.\n"
 
 	// memoryBanner is the banner of a shell that was started without -dir.
 	memoryBanner = "minikv: in-memory store, nothing is saved when you leave.\n" + commandsLine
+
+	// help is what the command help writes, and what minikv -h ends with:
+	// every command of the shell.
+	help = `  put <key> <value>  store the value under the key, in place of the one that
+                     is there. The key is one word and the value is the rest
+                     of the line, without the blanks around it.
+  get <key>          show the value of the key
+  delete <key>       remove the key and its value
+  keys               list every key, in byte order, one on a line
+  batch              start a batch: every put and delete after it is kept and
+                     not made, and get and keys show the store without them
+  write              make the puts and deletes of the batch as one, all of
+                     them or none, and end the batch
+  cancel             drop the batch
+  verify             read every record in the data files, check it against its
+                     checksum, and say which values are lost with a bad one
+  help               show this list
+Ctrl-D, or the end of the input, leaves the shell. A batch that is still open
+then is not written.
+`
+	// readOnlyHelp follows help in a shell that was started with -read-only.
+	readOnlyHelp = "This shell only reads the store: put, delete and batch are refused.\n"
 
 	// blanks separate the words of a command and are trimmed from both
 	// ends of a line.
@@ -39,7 +61,7 @@ func dirBanner(dir string, keys int) string {
 // -read-only on the store in dir, which held keys keys then.
 func readOnlyBanner(dir string, keys int) string {
 	return fmt.Sprintf("minikv: store in %s, %s, open for reading only. It shows what another shell or program writes.\n", dir, keyCount(keys)) +
-		"Commands: get <key>, keys, verify. Ctrl-D to quit.\n"
+		"Commands: get <key>, keys, verify, help. Ctrl-D to quit.\n"
 }
 
 func keyCount(keys int) string {
@@ -225,6 +247,20 @@ func (sh *shell) execute(line string, out io.Writer) error {
 			}
 			sh.batch = nil
 		}
+
+	case "help":
+		if rest != "" {
+			reply = "usage: help"
+			break
+		}
+		text := help
+		// An empty batch changes nothing, and is refused by a store that
+		// takes no writes.
+		if errors.Is(db.Write(new(minikv.Batch)), minikv.ErrReadOnly) {
+			text += readOnlyHelp
+		}
+		_, err := io.WriteString(out, text)
+		return err
 
 	case "cancel":
 		if rest != "" {

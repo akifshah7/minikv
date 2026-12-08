@@ -9,7 +9,7 @@ import (
 	"minikv"
 )
 
-const unknownSuffix = "; the commands are: put <key> <value>, get <key>, delete <key>, keys, batch, verify\n"
+const unknownSuffix = "; the commands are: put <key> <value>, get <key>, delete <key>, keys, batch, verify, help\n"
 
 // session runs input through a fresh shell and returns everything it wrote.
 func session(t *testing.T, input string, interactive bool) string {

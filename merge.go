@@ -79,7 +79,7 @@ func (db *DB) Merge() error {
 	// newest file holds a later record of its key. That later record
 	// has to be on disk before the older one goes, or a power loss
 	// could take both.
-	if err := db.active.sync(); err != nil {
+	if err := db.syncNewest(); err != nil {
 		return err
 	}
 	db.mergeStep(stepSyncedNewest)

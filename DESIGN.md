@@ -1,6 +1,6 @@
 # minikv design
 
-Decisions made so far, before any code. minikv is a small embedded key-value store in Go in the style of Bitcask: an append-only log on disk and an index of every key in memory. Bitcask's paper is not on this machine, so the comparison with Bitcask is from memory.
+The design of minikv 1.0.0: what was decided, most of it before any code, and where a section says "as built", what was built. minikv is a small embedded key-value store in Go in the style of Bitcask: an append-only log on disk and an index of every key in memory. Bitcask's paper is not on this machine, so the comparison with Bitcask is from memory.
 
 The last section lists what is still open. [FEATURES.md](FEATURES.md) is the checklist of what gets built, in stages.
 
@@ -53,6 +53,7 @@ In from the first version:
 - **The limit** is `Options.MaxFileSize`, in bytes, 64 MiB by default. It is not stored with the data, so a store can be opened with a different limit each time.
 - **When:** before a `Put` or `Delete` writes its record. If the record would take the newest file past the limit, that file is synced and closed, the next number is created with its header, the hint file of the closed file is written, and the record goes to the new file. A file therefore never grows past the limit, and may reach it exactly.
 - **A record larger than the limit** is still written, alone in a file of its own. A file that holds no record yet takes any record, so no file is left with only a header.
+- **Once the next file is in the directory, it is the newest**, also when its header cannot be written, as on a disk that is full. The write that needed the file returns the error, and the file stays: empty, or with the first bytes of a header if those could not be taken out again. The next write, whatever its size, writes the header there and then its record; it starts no other file and does not go back to the full one. A store that is closed in between is opened like any store whose newest file has a header that was cut short (see File header). The file is not removed, because a store that is open for reading only may have seen it by then, and takes the next file to mean that the one before it is complete: removing it, or appending to the full file again, would leave that reader on a file that is gone and without the records that followed. The hint file of the full file is written all the same.
 - **Older files are never written again.** The store opens them for reading only, in `Open` to scan them and later when `Get` reads a record from one. Their permissions on disk are not changed.
 - **On open** the data files are found by name and read in number order; the highest number is the newest, and new records go to it. The numbers need not be consecutive, since compaction will leave gaps. A name that `%06d.data` would not produce is not a data file, and anything that is not a data file is ignored.
 
@@ -65,7 +66,7 @@ Five bytes at the start of every data file:
 | 0 | 4 | Magic number: the ASCII bytes `MKVD` (`4d 4b 56 44`) |
 | 4 | 1 | Format version, currently `1` |
 
-`Open` writes the header to a file that is new or empty, and refuses a file with another magic number or another version. A file shorter than five bytes is refused too, unless its bytes are the start of the header: that is a header whose write was cut short, and `Open` completes it.
+`Open` writes the header to a file that is new or empty, and refuses a file with another magic number or another version. A file shorter than five bytes is refused too, unless its bytes are the start of the header: that is a header whose write was cut short, and `Open` completes it. A store that could not write the header of a file it started at rollover completes it itself, with its next write: see Rollover.
 
 ### Record
 
@@ -209,7 +210,7 @@ As built. `Merge()` rewrites every data file but the newest, so that together th
   - after each of those data files is removed, before the next.
 
   The hint file of a merged file is not synced for its own sake: if a power loss takes it away again, `Open` writes it. That is 2 syncs of the directory, plus up to 2 for each merged file and 1 for each old file that is left over.
-- **The newest data file is synced before anything is dropped.** A record in an older file is out of date because the newest file holds a later record of its key, and nothing else has synced that record yet: there are no sync modes, and `Put` only hands it to the operating system. Without this sync, a power loss after a merge could take the later record after the merge had removed the earlier one, and the key would have neither value.
+- **The newest data file is synced before anything is dropped.** A record in an older file is out of date because the newest file holds a later record of its key, and that record may not be synced yet: it can be a second old with the default sync mode, and of any age with `SyncNever`. Without this sync, a power loss after a merge could take the later record after the merge had removed the earlier one, and the key would have neither value.
 - **How this is tested.** No test cuts the power. A test follows `Merge` through the function it calls between its steps, keeps the directory as it was at the last sync and the changes made since, and opens every directory that is that one with some of those changes; with more than four changes since the last sync, which only the hint files of the left-over files reach, it opens a sample. It also requires both syncs above to come before the first change. Taking out any one of the syncs makes it fail. The test takes `Merge` at its word that it synced: it does not see the `fsync` calls themselves, which needs the file interface.
 - **A failure during the replacement** returns the error and leaves a mix of merged and old files that is a correct store, in memory and on disk. The merged files that were not put in place are removed. The next `Merge` starts from what is there.
 - **A hint file is never next to a data file that it does not belong to.** The old one goes before the data file is replaced and the new one comes after. The hint file is written as the merged file is written, without reading it again. One that cannot be written or put in place is skipped, as at rollover, and `Open` writes it.
@@ -276,6 +277,7 @@ As built. A batch is a list of puts and deletes that the store takes as one: aft
 - **A store from `New`** makes the puts and deletes one after the other in its map. Nothing can fail there.
 - **Measured** by hand, with 200,000 keys of 16 bytes and values of 16 bytes into one data file: 1.1 to 1.7 µs for each record through `Put`, 0.6 to 0.8 µs in batches of 10, 0.4 to 0.6 µs in batches of 100 and 0.3 to 0.6 µs in batches of 1,000. What a batch saves is a write call for each record.
 - **A closed store** fails `Write` with an error that wraps `os.ErrClosed`, also for an empty batch.
+- **Synced as a record is**, by the sync mode (see Durability). With `SyncAlways`, `Write` syncs once, when all the records of the batch are written, and a batch whose sync fails is taken out of the file whole. With the default, a batch that `Write` returned for can be gone after a power loss within the next second, whole.
 
 ### A write that fails
 
@@ -287,7 +289,6 @@ For all or none to hold, a `Write` that returns an error must not leave a part o
 
 Not done:
 
-- **A sync.** A batch is handed to the operating system like a record, and there are no sync modes yet. After a power loss a batch that `Write` returned for can be gone.
 - **A power loss that keeps a later part of a write and not an earlier one.** `Open` relies on a write that was cut short being a start of what was written. If a filesystem keeps a later record of a batch whole and an earlier one not, `Open` finds a good record behind a bad one and fails with its corruption error instead of cutting the batch off. Nothing is lost by that, and cutting the file by hand at the offset in the error repairs it. A number for each batch in its records would tell the two apart, at the cost of a format change.
 - **A limit on the size of a batch.** A batch is in memory once, in its own buffer, and goes to the file in one write call.
 - **Reads from a batch.** A batch cannot be asked what it holds, and `Get` does not see it before `Write`.
@@ -331,12 +332,26 @@ Not done:
 
 - `Put`, `Delete` and `Write` hand their records to the OS before returning, with no buffering inside minikv. A crash of the program therefore loses nothing; only power loss or a kernel crash can lose writes that were not yet synced.
 - A write that the operating system refuses, as on a full disk, leaves nothing in the file: see Batches, A write that fails.
-- One sync option with three settings:
-  - **Interval** (default, 1 second): a background fsync once a second. Power loss costs at most the last second of writes.
-  - **Always**: fsync before the write returns.
-  - **Never**: leave it to the OS.
-- `Sync()` can be called explicitly in every mode.
-- Closing the store and rolling over to a new file always sync.
+- One sync option with three settings, `Options.Sync`. As built:
+  - **`SyncInterval`** (the default and the zero value, 1 second): a background fsync of the newest data file once a second. Power loss costs at most about the last second of writes.
+  - **`SyncAlways`**: fsync before `Put`, `Delete` and `Write` return. `Write` syncs once for its whole batch, so a batch is the way to pay for one sync with many records.
+  - **`SyncNever`**: leave it to the OS.
+- Closing the store and rolling over to a new file sync in every mode, and so does `Merge` before it drops anything. A file that is no longer the newest was synced when it was closed and is never synced again.
+- **The background sync is a goroutine** that `Open` starts and `Close` ends, and the only one of a store besides the caller's. Once a second it syncs the newest file if a record was appended since the last sync began; a store that is not written to is not synced. A write does not wait for a sync that is under way: an append takes no lock. What the two goroutines share is behind one mutex, which is held for a sync and while the next data file is started, so the sync never has a file that was closed under it. A record that is appended while a sync runs counts as not synced, and is in the next one.
+- **The interval is fixed** at one second. A write waits for its sync at most that long, plus the time the sync takes.
+- **A sync that fails stops the store.** `Put`, `Delete` and `Write` return its error from then on, a `Merge` that has anything to drop too, and `Close`, until the store is closed and opened again. It still reads. After a sync that failed, nothing says how much of what was written since the sync before it is on disk, and the operating system may report the next sync as good without having written those bytes, so a store that went on could end up with a gap in the middle of a data file. This holds for every sync of the newest file: in the background, after a write with `SyncAlways`, at rollover and in `Merge`.
+  - **In the background**, the writes that the sync was for have already returned without an error. They stay in the store and in the file. The next `Put`, `Delete` or `Write` returns the error, and so does `Close`, also when no write came in between.
+  - **With `SyncAlways`**, the write that the sync was for returns the error and counts as failed: its record is taken out of the file again, as after a write that fails (see Batches), and the store holds what it held.
+- **A store that is open for reading only** syncs nothing, whatever `Options.Sync` says, and a store from `New` has nothing to sync.
+
+Not done:
+
+- **`Sync()`**, to ask for a sync in any mode. With `SyncNever` a program has no way to ask for one short of `Close`.
+- **A sync of the directory after a data file is created** (see Open). With `SyncAlways`, the records in a data file that was just started are synced, but that the new file is still in the directory after a power loss is left to the filesystem.
+- **Another interval than one second**, and a flag for the sync mode in the shell, which uses the default.
+- **A record whose sync failed and that cannot be taken out of the file again**, with `SyncAlways`, stays there. The write has returned an error, and the next `Open` finds the record. Not tested: nothing here makes a truncate fail on its own.
+- **`Close` does not try once more** in a store that a failed sync stopped. It returns that error and closes the files.
+- **The fsync calls are not seen by a test.** The tests count the syncs through a function that the store calls before each one, which only tests set, and make them fail through it. The calls themselves were counted by hand with `strace`.
 
 The default is not fsync on every write because of its cost. Appending 128-byte records on this machine (2026-12-07):
 
@@ -386,7 +401,7 @@ As built. `Verify` reads every record in every data file of the store and checks
 - **Where a damaged record ends** is not always known, since its lengths may be what is damaged. They are taken to be right if the index has a record of that key and size there, if the file ends where they say, or if a good record starts where they say. Otherwise the part runs to the next good record, found by the search that `Open` uses to tell damage from a torn write, and no further than the next record that the index has. So two damaged records that follow each other and that the store no longer reads are reported as one part.
 - **A record that is good but not where the store has it** is found as well: every key of the index must have been seen as a good record at its place. Keys that were not, and that are in no damaged part, are read one by one and reported with the place where the store looks for them. A hint file that is whole and wrong leads to that, and so does an older file that is cut short while the store is open.
 - **A file whose header is damaged or that is gone** while the store is open is one part, with every key that the store reads from it.
-- **The newest file is read as far as the store has written it.** What a write that failed left behind it, when it could not be removed, is not read.
+- **The newest file is read as far as the store has written it.** What a write that failed left behind it, when it could not be removed, is not read, and neither is a newest file whose header is still to be written: it has no record.
 - **Nothing is changed or repaired.** Damage is not an error of `Verify`; the error is for a store that is closed or a file that cannot be read.
 - **In a reader** (see Reading next to a writer), `Verify` first looks at what the writer has done. If it finds damage and the files are no longer the ones that the reader read, a merge may have moved them under it, so it reads the store again and starts over, up to 20 times. If the store cannot be read again because of the damage, what was found stands. A last record of the newest file that is not whole is a write in progress to a reader and not reported; the writer's own `Verify` reports it.
 - **Measured** on this machine, which was not idle: 110,000 records of 16-byte keys and values in five data files of 1 MiB, in the operating system's cache, take 20 to 40 ms, and 550,000 records in 24 files take 167 to 213 ms. A `Scan` of all the values of those stores took 100 and 700 ms.
@@ -406,7 +421,8 @@ The library is package `minikv` at the repository root. The shell lives in `cmd/
 ```
 minikv/
   go.mod              module minikv
-  db.go               Open, Close, Get, Put, Delete, Keys, Scan, Sync
+  db.go               Open, Close, Get, Put, Delete, Keys, Scan
+  sync.go             the sync modes, and the sync in the background
   batch.go            Batch, and Write, which makes its puts and deletes as one
   readonly.go         a store that is open for reading only, next to a writer
   options.go          directory, sync mode, max file size
@@ -418,12 +434,13 @@ minikv/
   merge.go            Merge: rewriting the older data files
   verify.go           Verify: reading every record and reporting the bad ones
   lock.go             directory lock: the LOCK file, ErrLocked
+  version.go          Version, the version of minikv
   lock_flock.go       the lock itself, where the system has flock
   lock_other.go       no lock, everywhere else
   *_test.go
   cmd/minikv/
     main.go           flags, opens the store, starts the shell
-    shell.go          the loop that reads commands, and the batch that is open
+    shell.go          the loop that reads commands, the batch that is open, and the text of help
     shell_test.go
 ```
 
@@ -433,7 +450,9 @@ One package with unexported helpers is enough at this size. Split into `internal
 
 An interactive shell from the first version, started by `minikv -dir <path>`. The directory is created if it does not exist. Without `-dir` the shell runs on an in-memory store and says so in its banner; that mode goes away if the in-memory `New()` does.
 
-- **Commands:** `put <key> <value>`, `get <key>`, `delete <key>`, `keys`, `help`, `exit`. For `put`, the value is the rest of the line, so it can contain spaces. `keys` prints every key in the store, one per line.
+- **Commands:** `put <key> <value>`, `get <key>`, `delete <key>`, `keys`, `help`, `exit`. For `put`, the value is the rest of the line, so it can contain spaces. `keys` prints every key in the store, one per line. As built, there is no `exit`: Ctrl-D leaves the shell.
+- **`help`** writes a line or two for every command, in the order `put`, `get`, `delete`, `keys`, `batch`, `write`, `cancel`, `verify`, `help`, and how to leave. In a shell with `-read-only` it adds that `put`, `delete` and `batch` are refused; it finds that out as `batch` does. The banner and the answer to an unknown command name the commands on one line, and end in `help`.
+- **`-version` and `-h`.** `minikv -version` prints `minikv 1.0.0` and opens no store. `minikv -h` prints the version, the usage text with the flags, and the list that `help` writes, on the error output as the flag package does. After a wrong argument only the usage text follows the message. The version is the constant `Version` of the library; the banner does not show it. It is not the version of the format on disk, which stays 1.
 - **`verify`** reads every record of the store and writes two lines for every part that is bad: where it is and what is wrong, and which values are in it, at most ten keys by name. A last line sums up, and starts with `OK` when nothing is wrong. It works in a shell with `-read-only` and in a batch. See Verify.
 - **`batch`, `write` and `cancel`.** As built, and not in the first plan. After `batch`, the shell keeps each `put` and `delete` in a batch of the library and answers `kept` with their number, where it answers `OK` for one that is in the store. `write` hands the batch to `Write`, which makes all of them or none, and `cancel` drops it.
   - **Lines, not one line.** A `put` takes the rest of its line as the value, so several of them do not fit on one line without a sign that no value could then contain.
@@ -452,7 +471,7 @@ An interactive shell from the first version, started by `minikv -dir <path>`. Th
 - **One shell for each directory.** A shell that is started on a directory that another shell or program has open does not start: it says in one line that the store is already open and where, and that `-read-only` starts a shell that reads it, and ends with status 1. See Lock file.
 - **`-read-only`** starts a shell that only reads, on a directory that must be there, also while another shell or program has that store open, and also before there is a store in it. `get` and `keys` show what the other one has written by then; `put` and `delete` answer that the store is open for reading only. It needs `-dir` and does not go with `-max-file-size`. See Reading next to a writer.
 
-The shell holds the store open for a long time, so between operations it relies on the sync interval, and a second shell on the same directory is refused by the lock unless it is started with `-read-only`.
+The shell holds the store open for a long time, so between operations it relies on the sync interval, which is the default sync mode of the library (see Durability; the shell has no flag for another), and a second shell on the same directory is refused by the lock unless it is started with `-read-only`.
 
 ## Testing
 
@@ -475,7 +494,8 @@ Not testable here:
 ## Open
 
 - **Limits and defaults:** maximum key and value sizes below the 4 GiB − 1 that the record format allows, and whether an empty key is allowed. The default maximum file size is 64 MiB.
-- **Durable file creation:** the directory is not synced after a data file is created, so after a power loss a new file can be missing altogether. The same goes for the rename of a hint file. This belongs with the sync modes. `Merge` is the one place that syncs the directory so far.
+- **Durable file creation:** the directory is not synced after a data file is created, so after a power loss a new file can be missing altogether. The same goes for the rename of a hint file. The sync modes are built and did not bring this: they sync the newest data file, not the directory. `Merge` is the one place that syncs the directory so far.
+- **Durability:** an explicit `Sync()`, whether the interval can be set, a flag for the sync mode in the shell, and whether a store that a failed sync stopped should have a way back short of opening it again. See Durability.
 - **Hint files:** how a hint file that could not be written is reported, since the write that caused it succeeds; whether the hint is written in the background; and the items under Hint files, Still to do.
 - **Recovery gaps:** whether to add a checksum over the record header, for the damaged lengths that the search for a good record does not catch and for the torn write that it takes for damage; whether a tail of zeros should be cut off instead of failing `Open`; and how to notice an older file without a hint file that was cut exactly on a record boundary. All are described under Recovery.
 - **Tombstones for missing keys:** whether `Delete` skips the tombstone when the key is not in the store, now that `Open` reads the file back.
@@ -484,5 +504,5 @@ Not testable here:
 - **The library API in detail.** Settled: keys and values are `[]byte`, `Get` returns `ErrNotFound` for a missing key, deleting a missing key succeeds, and `Keys` lists every key in byte order. `Open(dir string, options *Options) (*DB, error)` creates the directory if it is missing; `nil` options and the zero value of each field mean the default. Still open: the other error values (the errors from `Open` and `Put`, and from `Get` for a record that is damaged or cannot be read, are plain messages so far), what a store does after `Close` (as built, `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed`, and `Keys` still lists the keys), and whether the in-memory `New()` stays.
 - **Reading next to a writer:** whether a reader should look less often than at every read, and how; and the search for a good record behind a last record that is not whole, which a reader does not make. See Reading next to a writer.
 - **Reads and concurrency:** `Get` opens and closes the handles of older files as it goes, so it changes the store's state. When the store becomes safe for concurrent readers, that set of handles needs its own lock, and a handle must not be closed while another reader uses it. `Keys` changes the store's state too, since it brings the sorted keys of the index up to date, and needs the same care.
-- **Batches:** whether `Write` syncs, which belongs with the sync modes; a number for each batch in its records, for a power loss that keeps a later part of a write and not an earlier one; and a limit on the size of a batch. What a batch is on disk and what `Open` does with one that is not whole are settled, see Batches.
+- **Batches:** a number for each batch in its records, for a power loss that keeps a later part of a write and not an earlier one; and a limit on the size of a batch. What a batch is on disk and what `Open` does with one that is not whole are settled, see Batches.
 - **Shell input:** whether the shell needs a way to type a key that contains spaces, or a value that is empty or starts or ends with a space.
