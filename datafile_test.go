@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -159,8 +160,15 @@ func TestOpenCreatesDataFileWithHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("the store directory holds %d entries, want only %s", len(entries), dataFileName)
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if want := []string{dataFileName, lockName}; !slices.Equal(names, want) {
+		t.Fatalf("the store directory holds %q, want only %q", names, want)
+	}
+	if got := mustReadFile(t, filepath.Join(dir, lockName)); len(got) != 0 {
+		t.Fatalf("the lock file holds % x, want it empty", got)
 	}
 }
 

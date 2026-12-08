@@ -183,7 +183,8 @@ func TestStoreThatCannotBeOpened(t *testing.T) {
 	}
 }
 
-// dataFiles returns the names of the files in a store directory, sorted.
+// dataFiles returns the names of the files in a store directory, sorted,
+// but for the lock file, which every store has.
 func dataFiles(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -192,7 +193,9 @@ func dataFiles(t *testing.T, dir string) []string {
 	}
 	var names []string
 	for _, entry := range entries {
-		names = append(names, entry.Name())
+		if entry.Name() != "LOCK" {
+			names = append(names, entry.Name())
+		}
 	}
 	return names
 }

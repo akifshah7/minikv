@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -275,13 +276,9 @@ func TestOpenFailsOnCorruptRecord(t *testing.T) {
 	for i := 0; i < len(log.records)-1; i++ {
 		start, end := log.starts[i], log.starts[i+1]
 		for at := start; at < end; at++ {
-			// Skipped: the three high bytes of the two length fields.
-			// A bit set there makes the record claim to run past the end
-			// of this small file, which Open cannot tell from a torn
-			// write at the tail.
-			if in := at - start; (in >= 6 && in <= 8) || (in >= 10 && in <= 12) {
-				continue
-			}
+			// That includes the high bytes of the two length fields. A
+			// bit set there makes the record claim to run past the end
+			// of this small file, as a torn write at the tail does.
 			damaged := slices.Clone(log.data)
 			damaged[at] ^= 0x01
 			dir, path := writeDataFile(t, damaged)
@@ -300,6 +297,257 @@ func TestOpenFailsOnCorruptRecord(t *testing.T) {
 				t.Fatalf("record %d, byte %d flipped: Open changed the file it rejected", i, at)
 			}
 		}
+	}
+}
+
+// wantOpenFails checks that Open fails on the store in dir with an error
+// that names the data file at path and has every one of mentions in it, and
+// that it leaves the file with the given content.
+func wantOpenFails(t *testing.T, dir, path string, content []byte, mentions ...string) {
+	t.Helper()
+	db, err := minikv.Open(dir, nil)
+	if err == nil {
+		db.Close()
+		t.Fatalf("Open succeeded, and left a file of %d bytes where it was given %d", len(mustReadFile(t, path)), len(content))
+	}
+	for _, want := range append([]string{path}, mentions...) {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
+	}
+	if got := mustReadFile(t, path); !bytes.Equal(got, content) {
+		t.Fatalf("Open changed the file it rejected: it is %d bytes, and was %d", len(got), len(content))
+	}
+}
+
+// A few bytes written over any place before the last record must make Open
+// fail and say where, without touching the file. Where they fall on a
+// length, the record may seem to run to the end of the file or past it, as
+// a write that a crash cut short does, and Open must not cut the file
+// there: the records after it are good.
+func TestOpenFailsOnBytesOverwrittenBeforeTheLastRecord(t *testing.T) {
+	log := writeTornLog(t)
+	last := len(log.records) - 1
+	cuts := 0 // how often the record seemed to reach the end of the file
+
+	for _, pattern := range []string{"\xff\xff\xff", "abc", "\x00\x00\x00", "\x00\x01\x00"} {
+		for at := len(fileHeader); at+len(pattern) <= log.starts[last]; at++ {
+			damaged := slices.Clone(log.data)
+			copy(damaged[at:], pattern)
+			if bytes.Equal(damaged, log.data) {
+				continue
+			}
+			// The record that has the first byte that changed.
+			record := 0
+			for first := at; damaged[first] == log.data[first] || first >= log.starts[record+1]; {
+				if damaged[first] == log.data[first] {
+					first++
+				} else {
+					record++
+				}
+			}
+			dir, path := writeDataFile(t, damaged)
+
+			db, err := minikv.Open(dir, nil)
+			if err == nil {
+				db.Close()
+				t.Fatalf("% x written at offset %d, in record %d: Open succeeded, and left a file of %d bytes where it was given %d",
+					pattern, at, record, len(mustReadFile(t, path)), len(damaged))
+			}
+			for _, want := range []string{path, fmt.Sprintf("corrupt record at offset %d:", log.starts[record])} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("% x written at offset %d, in record %d: error %q does not mention %q", pattern, at, record, err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "a good record follows") {
+				cuts++
+			}
+			if got := mustReadFile(t, path); !bytes.Equal(got, damaged) {
+				t.Fatalf("% x written at offset %d, in record %d: Open changed the file it rejected", pattern, at, record)
+			}
+		}
+	}
+	if cuts < 100 {
+		t.Fatalf("only %d of the damaged records seemed to reach the end of the file: the test does not try what it is for", cuts)
+	}
+}
+
+// Whatever is written over the file and wherever it is cut, Open must never
+// cut off a record that is still whole and as it was written: it either
+// fails and leaves the file alone, or what it removes holds no such record.
+func TestOpenNeverCutsOffAGoodRecord(t *testing.T) {
+	log := writeTornLog(t)
+	rng := rand.New(rand.NewPCG(1, 2))
+	failed, cut := 0, 0
+
+	for round := 0; round < 2000; round++ {
+		damaged := slices.Clone(log.data)
+		var what []string
+		for spots := 1 + rng.IntN(3); spots > 0; spots-- {
+			at := len(fileHeader) + rng.IntN(len(damaged)-len(fileHeader))
+			n := min(1+rng.IntN(6), len(damaged)-at)
+			for i := range n {
+				// Mostly bytes that lengths are made of.
+				damaged[at+i] = []byte{0x00, 0x01, 0xff, byte(rng.IntN(256))}[rng.IntN(4)]
+			}
+			what = append(what, fmt.Sprintf("% x at offset %d", damaged[at:at+n], at))
+		}
+		if rng.IntN(3) == 0 {
+			damaged = damaged[:len(fileHeader)+rng.IntN(len(damaged)-len(fileHeader))]
+			what = append(what, fmt.Sprintf("cut to %d bytes", len(damaged)))
+		}
+		dir, path := writeDataFile(t, damaged)
+
+		db, err := minikv.Open(dir, nil)
+		if err != nil {
+			failed++
+			if got := mustReadFile(t, path); !bytes.Equal(got, damaged) {
+				t.Fatalf("round %d, %s: Open failed with %q but changed the file", round, what, err)
+			}
+			continue
+		}
+		mustClose(t, db)
+		kept := len(mustReadFile(t, path))
+		if kept < len(damaged) {
+			cut++
+		}
+		for i := range log.records {
+			start, end := log.starts[i], log.starts[i+1]
+			if start >= kept && end <= len(damaged) && bytes.Equal(damaged[start:end], log.data[start:end]) {
+				t.Fatalf("round %d, %s: Open cut the file to %d bytes, and with that removed record %d at offset %d, which was whole and good",
+					round, what, kept, i, start)
+			}
+		}
+	}
+	if failed < 200 || cut < 200 {
+		t.Fatalf("Open failed %d times and cut the file %d times: the test does not try what it is for", failed, cut)
+	}
+}
+
+// numbers returns n bytes that are small numbers of four bytes each, which
+// is as close as bytes that are no records get to looking like record
+// headers: every fourth offset has flags of zero and two lengths that fit.
+func numbers(n int) string {
+	b := make([]byte, 0, n)
+	for i := 0; len(b) < n; i++ {
+		b = binary.LittleEndian.AppendUint32(b, uint32(i%700))
+	}
+	return string(b[:n])
+}
+
+// The good record that shows the damage may be far behind the damaged one,
+// and larger than what Open reads at a time.
+func TestOpenFindsAGoodRecordFarBehindADamagedOne(t *testing.T) {
+	records := [][]byte{
+		rawRecord(0x00, "small", "1"),
+		rawRecord(0x00, "large", numbers(150_000)),
+		rawRecord(0x00, "text", strings.Repeat("all work and no play. ", 7_000)),
+		rawRecord(0x01, "small", ""),
+	}
+	starts := []int{len(fileHeader)}
+	for _, r := range records {
+		starts = append(starts, starts[len(starts)-1]+len(r))
+	}
+	content := slices.Concat(fileHeader, slices.Concat(records...))
+
+	// The value length of each record but the last, made too large.
+	for i := range records[:len(records)-1] {
+		damaged := slices.Clone(content)
+		damaged[starts[i]+12] |= 0x40
+		dir, path := writeDataFile(t, damaged)
+		wantOpenFails(t, dir, path, damaged,
+			fmt.Sprintf("corrupt record at offset %d:", starts[i]), fmt.Sprintf("a good record follows it at offset %d", starts[i+1]))
+	}
+
+	// Cut in the two large records, the file ends in a torn write, with
+	// nothing good behind it however much of the record is there.
+	for i, want := range []map[string]string{{"small": "1"}, {"small": "1", "large": numbers(150_000)}} {
+		for _, length := range []int{starts[i+1] + 12, starts[i+1] + 13 + 5 + 70_000, starts[i+2] - 1} {
+			dir, path := writeDataFile(t, content[:length])
+			db := mustOpen(t, dir)
+			wantState(t, db, want)
+			mustClose(t, db)
+			if got := mustReadFile(t, path); !bytes.Equal(got, content[:starts[i+1]]) {
+				t.Fatalf("cut at %d bytes: after Open the file is %d bytes, want the %d bytes before the torn record", length, len(got), starts[i+1])
+			}
+		}
+	}
+}
+
+// Open reads what follows a bad record 64 KB at a time. A good record must
+// be found wherever its header lies in that, also across the end of it.
+func TestOpenFindsAGoodRecordAtAnyDistance(t *testing.T) {
+	// A header that asks for more bytes than any file has, and after it
+	// bytes that are no records: their flags are not flags.
+	bad := rawRecord(0x00, "k", "v")[:13]
+	binary.LittleEndian.PutUint32(bad[9:], 0xffffffff)
+	good := rawRecord(0x00, "found", "it")
+
+	for _, distance := range []int{0, 1, 12, 13, 64<<10 - 27, 64<<10 - 14, 64<<10 - 13, 64<<10 - 12, 64<<10 - 1, 64 << 10, 64<<10 + 1, 128<<10 - 25, 128<<10 - 24, 128 << 10} {
+		filler := bytes.Repeat([]byte{0xaa}, distance)
+		for _, tail := range []string{"", "\xaa", strings.Repeat("\xaa", 40)} {
+			content := slices.Concat(fileHeader, bad, filler, good, []byte(tail))
+			dir, path := writeDataFile(t, content)
+			wantOpenFails(t, dir, path, content,
+				fmt.Sprintf("corrupt record at offset %d:", len(fileHeader)),
+				fmt.Sprintf("a good record follows it at offset %d", len(fileHeader)+len(bad)+distance))
+		}
+
+		// Without the good record there is nothing to find, and with its
+		// last byte missing it is no record.
+		for _, rest := range [][]byte{nil, good[:len(good)-1]} {
+			dir, path := writeDataFile(t, slices.Concat(fileHeader, bad, filler, rest))
+			db := mustOpen(t, dir)
+			wantKeys(t, db)
+			mustClose(t, db)
+			if got := mustReadFile(t, path); !bytes.Equal(got, fileHeader) {
+				t.Fatalf("distance %d: after Open the file is %d bytes, want only the file header", distance, len(got))
+			}
+		}
+	}
+}
+
+// The search for a good record has a limit, which values that are mostly
+// zeros reach: each run of 13 zeros could be the header of an empty record,
+// and has to be checksummed to see that it is not. Past the limit, Open
+// still finds the record that ends the file, and so the damage, and it
+// still cuts off a torn write, which has no such record behind it.
+func TestOpenAtTheLimitOfTheSearchForAGoodRecord(t *testing.T) {
+	zeros := rawRecord(0x00, "zeros", strings.Repeat("\x00", 400))
+	records := [][]byte{rawRecord(0x00, "a", "1"), zeros, rawRecord(0x00, "b", "2"), rawRecord(0x01, "a", "")}
+	starts := []int{len(fileHeader)}
+	for _, r := range records {
+		starts = append(starts, starts[len(starts)-1]+len(r))
+	}
+	content := slices.Concat(fileHeader, slices.Concat(records...))
+	damaged := slices.Clone(content)
+	damaged[starts[1]+12] |= 0x40 // the value length of the record of zeros
+	torn := content[:starts[1]+300]
+
+	for _, test := range []struct {
+		name      string
+		limit     int64
+		goodAfter int // the record that Open finds behind the damaged one
+	}{
+		{"limit not reached", 1 << 20, 2},
+		{"limit reached", 100 * 13, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := minikv.SetGoodRecordSearchLimit(test.limit)
+			defer minikv.SetGoodRecordSearchLimit(old)
+
+			dir, path := writeDataFile(t, damaged)
+			wantOpenFails(t, dir, path, damaged,
+				fmt.Sprintf("corrupt record at offset %d:", starts[1]), fmt.Sprintf("a good record follows it at offset %d", starts[test.goodAfter]))
+
+			dir, path = writeDataFile(t, torn)
+			db := mustOpen(t, dir)
+			wantState(t, db, map[string]string{"a": "1"})
+			mustClose(t, db)
+			if got := mustReadFile(t, path); !bytes.Equal(got, content[:starts[1]]) {
+				t.Fatalf("after Open the file is %d bytes, want the %d bytes before the torn record", len(got), starts[1])
+			}
+		})
 	}
 }
 
@@ -387,6 +635,7 @@ func FuzzOpen(f *testing.F) {
 	f.Add(slices.Concat(fileHeader, rawRecord(0x02, "k", "v")))
 	f.Add(slices.Concat(fileHeader, rawRecord(0x01, "k", "v"), rawRecord(0x00, "k", "v")))
 	f.Add(slices.Concat(fileHeader, make([]byte, 40)))
+	f.Add(slices.Concat(fileHeader, rawRecord(0x00, "a", "1")[:12], []byte{0xff}, []byte("a1"), rawRecord(0x00, "b", "2")))
 	f.Add([]byte("not a data file at all"))
 
 	f.Fuzz(func(t *testing.T, content []byte) {

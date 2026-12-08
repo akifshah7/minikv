@@ -25,16 +25,22 @@ func mustOpenWith(t *testing.T, dir string, maxFileSize int64) *minikv.DB {
 	return db
 }
 
-// dirNames returns the names of everything in dir, sorted.
+// lockName is the name of the file that an open store holds its lock on.
+const lockName = "LOCK"
+
+// dirNames returns the names of everything in dir, sorted, but for the lock
+// file, which every directory that was opened has.
 func dirNames(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := make([]string, len(entries))
-	for i, entry := range entries {
-		names[i] = entry.Name()
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Name() != lockName {
+			names = append(names, entry.Name())
+		}
 	}
 	return names
 }

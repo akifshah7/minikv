@@ -7,6 +7,8 @@ A small embedded key-value store in Go that keeps its data in an append-only log
 
 `-dir` names the directory that holds the store; it is created if it does not exist. What you put is saved as you go and is there the next time the shell is started on the same directory. Without `-dir` the store is in memory only and the data is gone when the shell ends.
 
+Only one shell or program can have a directory open at a time. A second one that is started on it says that the store is already open and stops. The empty file `LOCK` in the directory is what the lock is held on; it stays there and does no harm when nothing has the store open, also after Ctrl-C or a crash.
+
 A data file may grow to 64 MiB before the next one is started. `-max-file-size` sets another limit in bytes, so a tiny one shows the files rolling over:
 
     ./bin/minikv -dir data -max-file-size 60

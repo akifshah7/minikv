@@ -14,3 +14,11 @@ const (
 	StepSyncedNewest = stepSyncedNewest
 	StepSyncedDir    = stepSyncedDir
 )
+
+// SetGoodRecordSearchLimit sets how many bytes Open may checksum when it
+// looks for a good record after one that is not whole, and returns the
+// limit that was set before.
+func SetGoodRecordSearchLimit(limit int64) (old int64) {
+	old, goodRecordSearchLimit = goodRecordSearchLimit, limit
+	return old
+}

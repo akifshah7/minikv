@@ -117,6 +117,10 @@ func createDataFile(dir string, number int) (*dataFile, error) {
 // Only the newest file can have been cut short by a crash, so only here is
 // that repaired: a header that is incomplete is completed, and a last
 // record that is incomplete or fails its checksum is cut off.
+//
+// A record with a damaged length can look like that too, with all the
+// records after it as a part of it. So nothing is cut off while a good
+// record follows: that is damage, and an error that leaves the file alone.
 func openNewestDataFile(dir string, number int, ix *index) (*dataFile, error) {
 	path := filepath.Join(dir, dataFileName(number))
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
@@ -130,6 +134,11 @@ func openNewestDataFile(dir string, number int, ix *index) (*dataFile, error) {
 		end, size, err := replay(f, number, ix, nil)
 		if err != nil || end == size {
 			return size, err
+		}
+		if at, found, err := findGoodRecord(f, end, size); err != nil {
+			return 0, err
+		} else if found {
+			return 0, fmt.Errorf("corrupt record at offset %d: it is incomplete or fails its checksum, and it is not a write that a crash cut short, because a good record follows it at offset %d", end, at)
 		}
 		return end, f.Truncate(end)
 	}()

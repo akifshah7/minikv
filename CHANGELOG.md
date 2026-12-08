@@ -1,5 +1,135 @@
 # Changelog
 
+## 2026-12-08: end of the bug round
+
+A round of bugs after the scans, with no new features. Five reports were looked at, each reproduced before anything was changed. Two were bugs and are fixed, in the two entries below this one. This entry closes the round; it adds no code.
+
+### State at the end of the round
+
+- **A store can be open only once at a time.** `Open` holds the operating system's lock on the file `LOCK` in the directory until `Close`. A second `Open` fails with `ErrLocked`, and a second shell says that the store is already open and ends with status 1. Before, two shells on one directory gave checksum errors from `get`, and one that started while the other wrote could cut records off that had been acknowledged.
+- **A damaged length in the middle of the newest data file makes `Open` fail** with a corruption error that names both offsets, and the file is left alone. Before, `Open` took the record for a torn write and cut the file there without a word, with every record after it.
+- Not changed, because they were not bugs: a key that was back after a delete and Ctrl-C had been put again from a second shell; and a directory that does not shrink is what a store without a merge does, since nothing calls `Merge` and the shell has no command for it.
+- Still missing from v1, as before: the sync modes, safety for concurrent use, and stopping after a write that fails part-way. The directory lock is no longer on that list.
+- Nothing from this round is committed.
+
+### Decided
+
+- **The merge command of the shell waits for a round of features.**
+- **No change to the file format in a round of bugs.** The checksum over the record header stays an open item, for what the search for a good record does not catch.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 159 tests, in about 50 s. One more run without the race detector passes too, in about 31 s, with no test skipped. Nothing failed, so nothing needed fixing.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- The fuzzers were not run beyond their saved inputs, which `go test` runs.
+- No benchmark was run. `Open` does more only when the newest file does not end with a whole record.
+- `scratch/` is empty again. `bin/` holds the shell that was built last.
+
+### Found
+
+Things that came up during the round and are not dealt with. All are items in `FEATURES.md` now.
+
+- **The lock needs `flock`.** Where there is none, as on Windows, nothing is locked. It was only run on a local filesystem on Linux, not on a network filesystem.
+- **Removing `LOCK` while a store is open** lets a second program in.
+- **What the search for a good record leaves:** a damaged length in the last record, one with only damaged records behind it, and one with megabytes of mostly zeros behind it in a file that does not end with a good record. And a torn write that holds a whole good record makes `Open` fail where it should cut.
+- **The limit of that search**, 4 GiB of checksummed bytes, was picked and not tuned. `Open` takes up to 3.4 s when 30 MiB of mostly zeros follow the bad record.
+- **A second `Close` returns an error**, that of closing a file that is closed. It does not touch the lock of a store that was opened since.
+- **A line that is entered in the same instant as Ctrl-C is thrown away by the terminal** before the shell reads it, and no `OK` is printed. With 1 ms between the two it did not happen.
+- **The first test runs of the round used `/tmp`** for their directories and removed them: `TMPDIR` and `GOTMPDIR` were not set. The later runs had both in `scratch/`.
+- **`DESIGN.md` still has the shell rely on a sync interval**, in the last line of Shell. There is none yet.
+
+### Changed
+
+- `FEATURES.md`: the directory lock and the damaged length ticked in Stage 1, the second shell in Stage 2, with their tests; the items for the points under Found, in Stages 0, 1, 3 and 4; its first paragraph.
+
+## 2026-12-08: bug round, a damaged length is not a torn write
+
+Later the same day as the entry below, and the same round of bugs. `Open` no longer cuts a data file at a record whose length is damaged while good records follow it.
+
+### Found
+
+- **Bytes written over a length in the middle of the data file made the next start cut the file there, with no error.** Reported after a few bytes were overwritten with `dd` in a store of one data file. Reproduced with 20 keys in a file of 647 bytes and three `ff` bytes over the lengths of record 8: the shell started with exit status 0 and no message, listed 7 keys, and the file was 222 bytes, the offset of record 8. The 13 records after it were gone from the file.
+- Three bytes written at every offset before the last record, in three patterns: with `ff ff ff` 178 of 606 places were cut without an error, with `abc` 173 of 606, with zeros none of 568. Every cut came from an overwrite that touched a key length or a value length. The others were reported as corruption, as they should be.
+- The cause was known and written down under Recovery in `DESIGN.md`: a damaged length that takes the record past the end of the file looks like a write that a crash cut short, and the checksum cannot help, since the record's end is not in the file.
+
+### Added
+
+- **`Open` looks for a good record behind a bad last one before it cuts** (`recover.go`, `datafile.go`). When the newest file does not end with a whole record, `Open` tries every offset after the start of the bad record as the start of a record that is whole, has a good checksum and has flags this version knows. If it finds one, it fails with `corrupt record at offset 222: it is incomplete or fails its checksum, and it is not a write that a crash cut short, because a good record follows it at offset 253` and leaves the file alone. If it finds none, the bad record is a torn write and is cut off as before.
+- **A limit on that search, and a second search behind it.** After 4 GiB of checksummed bytes the search stops and `Open` only looks for a good record that ends where the file ends, which is quick in any data and is what the last record is when the damage is in one place.
+- **Tests** (`recover_test.go`). A bit flipped in any byte before the last record now has to fail in the high bytes of the lengths too, which `TestOpenFailsOnCorruptRecord` used to skip. Three bytes written over every place before the last record, in four patterns. A good record 150 KB behind the damaged one and one that is 150 KB itself, and the same two records cut short at three lengths. A good record at 14 distances around the ends of the 64 KB that `Open` reads at a time, with and without bytes behind it. The limit of the search, set low: the damage is still found, by the record that ends the file, and a torn write is still cut off. And 2,000 random rounds of one to three overwrites and a cut now and then, in which `Open` must never remove a record that is whole and as it was written.
+- Each of these makes a test fail: taking the search out, taking out the second search, letting the second search accept a record that does not end the file, and moving on by a whole window instead of leaving the last 12 bytes for the next one.
+
+### Decided
+
+- **No format change.** A checksum over the record header would be exact, and stays an open item.
+- **At the limit `Open` does not fail, it goes on to cut.** The first version failed at the limit and said it could not tell. But the limit is reached by values that are mostly zeros, such as a few hundred KB of small four-byte numbers, and a crash in the middle of writing one would then have left a store that does not open until the file is cut by hand. With the second search that is not needed: what is still cut by mistake takes megabytes of such bytes behind the damaged length and a file that does not end with a good record either.
+- **A torn write that holds a whole good record among its bytes makes `Open` fail.** That takes a value with the bytes of a minikv record in it. Failing is the safe side: the file is left alone, and the error names the offset to cut it at.
+- **The limit is 4 GiB**, picked for a second or two and not tuned.
+
+### Changed
+
+- `scanRecords` and `Open` say in their comments what a bad last record can be.
+- `DESIGN.md` (Recovery, Open) and `FEATURES.md` (Stage 1) updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 159 tests, in about 50 s. Without the race detector they pass in about 30 s.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean.
+- The overwrites from Found again, through the shell: all 1,780 starts fail with one line on stderr and leave the file as it was. None is cut.
+- How long `Open` takes with 30 MiB behind the bad record, as a torn write and as damage with two good records at the end: random bytes and text under 0.1 s, zeros 0.8 to 0.9 s, small four-byte numbers 2.5 to 3.4 s, four-byte numbers around 500,000 2.0 s. Every torn write was cut off and every damaged file refused.
+- The fuzzers were not run beyond their saved inputs, which `go test` runs; `FuzzOpen` got one more, a damaged length with a good record behind it.
+
+### Left for later
+
+- What the search does not catch, and the torn write it takes for damage: both under Recovery in `DESIGN.md`, and an item in `FEATURES.md`.
+- A torn-write test that cuts a record larger than 64 KB at every byte length.
+
+## 2026-12-08: bug round, the directory lock
+
+A round of bugs, no new features. Three reports were looked at, and one of them led to a change: a store can now be open only once at a time.
+
+### Found
+
+- **Two shells on one directory damaged the store.** Reported as checksum errors from `get` after puts from two shells. Reproduced: with both shells open, `get` failed for nearly every key in both, with `corrupt record at offset ...: its checksum is ..., but its bytes give ...`. Each shell keeps its own count of where the data file ends and notes its records at offsets where the other's records are. The file itself stayed a good log: with both shells closed, the next start read every key, in 19 runs with the default file size and with limits of 1,000, 300 and 100 bytes.
+- **Puts that had printed `OK` could be lost for good.** One shell put 3,000-byte values as fast as it could while another was started over and over on the same directory. After everything was closed, 291 of about 18,000 keys that had got an `OK` were not found, in runs of consecutive keys. A shell that starts while the other is in the middle of a write can see a part of that record at the end of the file, take it for a torn write, and cut the file there, with everything the other shell wrote since the scan began. `strace` showed the `ftruncate`. It did not happen with 50-byte values, and not at the speed of someone typing.
+- **With a small file size one of two shells got stuck**: once the other had started the next data file, every put that needed a new file failed with `file exists`.
+- **Not a bug: a deleted key that was back after Ctrl-C.** Not reproduced in 1,000 random runs of put and delete sessions ended by Ctrl-C, a kill or the end of input, nor on a terminal. It was a put from a second shell on the same directory.
+- **Not a bug: the directory does not shrink.** 3,000 puts of one key with `-max-file-size 1000` and a delete leave 114 data files and 113 hint files, about 920 KB, and they stay. Nothing calls `Merge`, and the shell has no command for it; both were known. `Merge` called by a program on a copy of that directory left one file of 802 bytes. Left for a round of features.
+
+### Added
+
+- **A lock on the directory** (`lock.go`, `lock_flock.go`, `lock_other.go`, `db.go`). `Open` takes the operating system's exclusive `flock` on the file `LOCK` in the directory, which it creates, and `Close` gives it up. While it is held, another `Open` of the directory fails at once with an error that is the new `ErrLocked`, in another program or the same one, before it reads or changes anything in the directory.
+- **The shell refuses to start** on a directory that is open (`cmd/minikv/main.go`): `minikv: the store in data is already open in another shell or program. Leave that one first: a store can be open only once at a time.`, and exit status 1.
+- **Tests** (`lock_test.go`, `cmd/minikv/lock_test.go`). A second `Open` is refused by the directory's path, by the path with `/.` and through a symbolic link, leaves the directory as it was, a left-over temporary file included, and does not disturb the store that is open; it succeeds after `Close`. An `Open` that fails on a damaged data file does not keep the lock. A second program is refused, and gets in once the first was killed or has exited without `Close`; for this the test binary runs itself as the other program. A run of the shell on a directory that is open is refused.
+- Taking a shared lock instead of an exclusive one makes three of these tests fail: the two that open a second time, and the one of the shell.
+
+### Decided
+
+- **A lock file, not a lock on the directory itself**: `flock` on a directory cannot be taken on every filesystem.
+- **The lock file is never removed.** Removing it at `Close` would let two programs each hold a lock, one on the file that was removed and one on its successor.
+- **The lock is the operating system's, not a file with a process number in it**, so nothing is left to clean up after Ctrl-C or a crash.
+- **`Open` does not wait for the lock.** It fails at once.
+- **Where there is no `flock`**, as on Windows, nothing is locked and `Open` works as before.
+
+### Changed
+
+- `Open` is split: it takes the lock and calls `openLocked`, which is what `Open` was.
+- Every store directory now holds the file `LOCK`. The helpers that list a directory in the tests leave it out (`dirNames` in `rollover_test.go`, `dataFiles` in `cmd/minikv/main_test.go`), and `TestOpenCreatesDataFileWithHeader` expects it, empty.
+- `DESIGN.md` (Lock file, Shell, Repository layout), `FEATURES.md` (Stages 0, 1 and 2) and `README.md` updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 154 tests, in about 42 s. Without the race detector they pass in about 27 s.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean.
+- By hand, on a pseudo-terminal: a second shell on a directory that is open prints the line above and ends with status 1; the first carries on; after Ctrl-C in the first, the next shell starts and has every key.
+- The run that lost puts, again: 12,000 puts with an `OK`, all there afterwards; 113 starts of a second shell during them, all refused.
+- The first test runs of this session did not set `TMPDIR` and `GOTMPDIR` and so used `/tmp` for their directories, which they removed. The later ones had both in `scratch/`.
+
+### Left for later
+
+- The lock on a system without `flock`, and on a network filesystem. Both are items in `FEATURES.md`.
+- A `merge` command in the shell, or a merge that starts by itself.
+
 ## 2026-12-08: end of the day, after scans
 
 The store got range scans, in the two steps recorded below this entry: the index keeps its keys in order, and `Scan` goes through the keys between two bounds with their values. This entry closes the session; it adds no code.

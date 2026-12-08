@@ -84,6 +84,24 @@ Records follow the header with nothing between them. A record is a 13-byte heade
 - CRC-32C rather than the IEEE polynomial: it detects more errors and Go's `hash/crc32` uses the CPU instruction for it.
 - The 32-bit length fields cap a key and a value at 4 GiB − 1 each. Lower limits are still open.
 
+### Lock file
+
+As built. A store can be open only once at a time, in one program.
+
+- **`Open` locks the file `LOCK` in the directory** and holds the lock until `Close`. It creates the file if it is not there. The lock is the operating system's exclusive `flock` on the open file, asked for without waiting.
+- **A second `Open` of the directory fails at once** with an error that is `ErrLocked` and that names the directory and the lock file. That holds for another program, for another `Open` in the same program, and for any path that leads to the directory. The shell prints one line and ends with status 1.
+- **The lock comes first.** `Open` takes it right after it has made sure the directory exists, before it reads or changes anything else in it, so an `Open` that is refused leaves the directory alone: it cuts off no record and removes no temporary file. An `Open` that fails for another reason gives the lock up again.
+- **The lock goes with the program.** It belongs to the open file, not to the file in the directory, so a program that ends without `Close`, by Ctrl-C or a kill, holds it no longer, and a `LOCK` file from an earlier run locks nothing. There is nothing to clean up after a crash.
+- **The file stays, and is empty.** `Close` does not remove it. If it did, a program that had already opened the file could lock it after it was gone from the directory, while a third program locks the new file of that name, and both would have the store.
+- **Why it is needed.** Without it two programs wrote to the same store, and each went wrong in its own way. Each one keeps its own count of where the newest data file ends, so it noted its records at offsets where the other's records were, and `Get` failed with a checksum error for most keys while both ran. A program that was started while the other was in the middle of a write could see a part of that record at the end of the file, take it for a torn write and cut the file there, and with it every record the other had written since the scan began: puts that had returned without an error were gone. And once one program had started the next data file, the other could not: every `Put` that needed a new file failed because the file existed.
+
+Not done:
+
+- **A system without `flock`**, such as Windows: nothing is locked there, and a store can be opened twice.
+- **A filesystem on which `flock` does not work between machines**, as on some network filesystems. Only a local filesystem on Linux was run.
+- **Someone who removes `LOCK` while the store is open.** The next `Open` makes a new file and gets its lock.
+- **Opening for reading only** while another program has the store. There is no such mode.
+
 ## Index and reads
 
 As built. A store from `Open` holds no values in memory, only the index.
@@ -254,19 +272,25 @@ The default is not fsync on every write because of its cost. Appending 128-byte 
 
 On open, the index is rebuilt from the data files in number order. These rules are for a data file that `Open` scans: the newest one, and every older one without a hint file it can use. What `Open` does with a hint file, and what it then no longer sees, is under Hint files.
 
-- **A bad or incomplete record at the tail of the newest file** is a torn write. The file is truncated there and the store opens.
+- **A bad or incomplete record at the tail of the newest file** is a torn write. The file is truncated there and the store opens. A record that only seems to be at the tail, because one of its lengths is damaged, is not one: see below.
 - **A bad checksum anywhere else** is corruption. `Open` returns an error naming the file and offset, and does not drop data silently.
 
 As built: `Open` reads every data file that it scans from start to end, in number order, checks every checksum, and replays every put and tombstone into the index. It reads the values to check them but does not keep them. The two rules above come out as follows. Only the newest file is ever repaired. In an older file, a record that is cut short, a last record that fails its checksum, and a missing or incomplete file header all make `Open` fail.
 
-- **Torn write, cut off:** the last record runs past the end of the file (its header is incomplete, or its lengths ask for more bytes than are left), or it ends exactly at the end of the file and fails its checksum.
+- **Torn write, cut off:** the last record runs past the end of the file (its header is incomplete, or its lengths ask for more bytes than are left), or it ends exactly at the end of the file and fails its checksum. And no good record follows it, which is the next point.
+- **A record that seems to reach the end of the file is not cut off while a good record follows it.** A damaged length can make a record in the middle of the file ask for more bytes than are left, or for exactly as many, and then it looks like a torn write with every record after it as a part of it. So before it cuts anything off, `Open` looks in the bytes after the start of the bad record for a record that is whole, has a good checksum and has flags this version knows. A torn write is the last thing in its file, so nothing of that kind follows it. If there is one, `Open` fails with `corrupt record at offset ...: ... a good record follows it at offset ...` and leaves the file alone.
+  - **Every offset is tried as the start of a record**, since the damaged length is what would have said where the next record starts. An offset whose flags are not flags or whose lengths do not fit in the file is skipped without a checksum, and in text and in random bytes that is nearly every offset: 30 MiB of either take under 0.1 s.
+  - **The search has a limit: 4 GiB of bytes checksummed**, a second or two. Values that are mostly zeros reach it, such as megabytes of small four-byte numbers. About every other offset in them looks like a header with lengths that fit, some with megabytes to checksum, and without a limit `Open` could be at it for hours.
+  - **At the limit, `Open` looks for a good record that ends where the file ends** instead. That is what the last record is in a file with damage further up and nothing else wrong, and hardly any offset has lengths that add up to it, so this is quick whatever the bytes are. Damage in one place is therefore found in any data. With 30 MiB of zeros or of four-byte numbers behind the bad record, `Open` took 0.8 to 3.4 s, for a torn write and for damage alike.
+  - **Only the newest file is searched.** In an older file a bad last record makes `Open` fail as it is.
 - **Corruption, `Open` fails:** a record fails its checksum and more bytes follow it. The file is not changed.
 - **Also refused, wherever it is:** a record with a correct checksum but a flag this version does not know, or a tombstone that carries a value. Only another version or another program can have written it.
 - Lengths are checked against the size of the file before any memory is allocated for the record.
 
-Three cases the scan cannot get right with the current format:
+Cases the scan cannot get right with the current format:
 
-- **A damaged length in the middle of the file that points past the end** looks exactly like a torn write at the tail. `Open` truncates there, and the records after it are lost without an error. A second checksum over the record header alone would tell the two apart, at the cost of a format change.
+- **A damaged length that points past the end, with no good record behind it that `Open` finds,** still looks like a torn write and is cut off, with whatever follows it. That is left in three cases. The damaged record is the last one: only that record is lost, as with a torn write. Every record after it is damaged too. Or the search reached its limit and the file does not end with a good record, because it has a torn write or more damage at its end as well; that takes megabytes of mostly zeros behind the damaged length. A second checksum over the record header alone would settle all three, at the cost of a format change.
+- **A torn write with a whole good record among its bytes** makes `Open` fail where it should cut the write off. That takes a value that holds the bytes of a minikv record, such as a value that is a copy of a data file. The error names the offset of the torn record, and cutting the file to that length by hand repairs it.
 - **A tail of zeros longer than one record header**, which some filesystems leave after a power loss when the file was extended but the data never reached the disk, is reported as corruption rather than cut off, because bytes follow the bad record. `Open` fails; nothing is lost, but the file needs fixing by hand.
 - **An older file cut exactly on a record boundary** looks complete. `Open` succeeds, and the records after the cut are missing without an error. A cut anywhere inside a record or inside the file header is caught. Nothing in the format says how many records or bytes a finished file should hold; a record count, length or checksum for each closed file would. The hint file written at rollover records the size of its data file, and `Open` fails when the data file is shorter than that, wherever the cut is. The gap is left only for an older file that has no hint file. In the newest file the same cut cannot be told from a store that simply stopped there, so this is only about older files.
 
@@ -285,7 +309,9 @@ minikv/
   recover.go          startup scan, truncating a torn tail
   hint.go             hint file layout, writing one for a closed data file
   merge.go            Merge: rewriting the older data files
-  lock.go             directory lock
+  lock.go             directory lock: the LOCK file, ErrLocked
+  lock_flock.go       the lock itself, where the system has flock
+  lock_other.go       no lock, everywhere else
   *_test.go
   cmd/minikv/
     main.go           flags, opens the store, starts the shell
@@ -305,6 +331,7 @@ An interactive shell from the first version, started by `minikv -dir <path>`. Th
 - **No line editing or history.** The standard library has no readline.
 - **Exit:** Ctrl-D and Ctrl-C both close the store cleanly, which syncs it. As built, only Ctrl-D does: Ctrl-C ends the process without `Close`. Nothing is lost by that, because every `put` and `delete` is already with the OS when its `OK` is printed; only the final sync is skipped.
 - **Exit status:** 0 after a normal end, 1 when the store cannot be opened or closed or the shell cannot read or write, 2 for bad arguments.
+- **One shell for each directory.** A shell that is started on a directory that another shell or program has open does not start: it says in one line that the store is already open and where, and ends with status 1. See Lock file.
 
 The shell holds the store open for a long time, so between operations it relies on the sync interval, and a second shell on the same directory is refused by the lock.
 
@@ -331,7 +358,7 @@ Not testable here:
 - **Limits and defaults:** maximum key and value sizes below the 4 GiB − 1 that the record format allows, and whether an empty key is allowed. The default maximum file size is 64 MiB.
 - **Durable file creation:** the directory is not synced after a data file is created, so after a power loss a new file can be missing altogether. The same goes for the rename of a hint file. This belongs with the sync modes. `Merge` is the one place that syncs the directory so far.
 - **Hint files:** how a hint file that could not be written is reported, since the write that caused it succeeds; whether the hint is written in the background; and the items under Hint files, Still to do.
-- **Recovery gaps:** whether to add a checksum over the record header, so a damaged length in the middle of a file is not taken for a torn tail; whether a tail of zeros should be cut off instead of failing `Open`; and how to notice an older file without a hint file that was cut exactly on a record boundary. All three are described under Recovery.
+- **Recovery gaps:** whether to add a checksum over the record header, for the damaged lengths that the search for a good record does not catch and for the torn write that it takes for damage; whether a tail of zeros should be cut off instead of failing `Open`; and how to notice an older file without a hint file that was cut exactly on a record boundary. All are described under Recovery.
 - **Tombstones for missing keys:** whether `Delete` skips the tombstone when the key is not in the store, now that `Open` reads the file back.
 - **Compaction:** what triggers `Merge`, how a crash in the middle is recovered, whether a merge that would gain nothing is skipped, and how reads and writes go on while it runs. How the merged files are numbered is settled, see Merge.
 - **Range scans:** a limit, a scan backwards and a scan by prefix, and what a scan sees of writes from another goroutine once the store allows them. How the keys are kept in order and the scan API, a callback with the end key left out, are settled, see Range scans.

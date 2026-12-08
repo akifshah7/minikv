@@ -61,7 +61,10 @@ func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) i
 	db, banner := minikv.New(), memoryBanner
 	if dirGiven {
 		var err error
-		if db, err = minikv.Open(*dir, &minikv.Options{MaxFileSize: *maxFileSize}); err != nil {
+		if db, err = minikv.Open(*dir, &minikv.Options{MaxFileSize: *maxFileSize}); errors.Is(err, minikv.ErrLocked) {
+			fmt.Fprintf(errOut, "minikv: the store in %s is already open in another shell or program. Leave that one first: a store can be open only once at a time.\n", *dir)
+			return 1
+		} else if err != nil {
 			fmt.Fprintln(errOut, err)
 			return 1
 		}

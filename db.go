@@ -50,7 +50,10 @@ type DB struct {
 	// because Get read a record from them. There are at most
 	// maxOpenReaders of them.
 	readers map[int]*os.File
-	closed  bool
+	// lock keeps other programs, and another Open in this one, out of dir
+	// from Open to Close.
+	lock   *dirLock
+	closed bool
 	// afterMergeStep is nil, except in tests. See mergeStep.
 	afterMergeStep func(what string)
 }
@@ -87,11 +90,22 @@ func New() *DB {
 //
 // A record at the very end of the newest file that is incomplete or fails
 // its checksum is taken for a write that a crash cut short, and Open
-// removes it from the file. Damage anywhere else in a data file that Open
+// removes it from the file. It is not taken for one if Open finds a good
+// record behind it: then the record only seems to reach the end of the
+// file, because one of its lengths is damaged, and that is damage like any
+// other. Damage anywhere else in a data file that Open
 // reads makes Open fail with an error that names the file and the offset,
 // and so does a data file that is shorter than its hint file says it was.
 // Open leaves the files as they are then. A record that is damaged in a
 // data file that Open did not read makes Get fail for its key.
+//
+// A store can be open only once at a time. Open takes a lock on the file
+// LOCK in dir, which it creates and which stays there, and holds it until
+// Close. While it is held, another Open of dir fails at once with an error
+// that is ErrLocked, in this program or any other, before it reads or
+// changes anything else in dir. A program that ends without Close holds the
+// lock no longer. This needs flock: on a system without it, such as
+// Windows, nothing is locked.
 //
 // Call Close when done with the store.
 func Open(dir string, options *Options) (*DB, error) {
@@ -102,6 +116,22 @@ func Open(dir string, options *Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("minikv: %w", err)
 	}
+	lock, err := lockDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	db, err := openLocked(dir, maxFileSize)
+	if err != nil {
+		lock.release()
+		return nil, err
+	}
+	db.lock = lock
+	return db, nil
+}
+
+// openLocked is Open for a directory that exists and that the caller holds
+// the lock on.
+func openLocked(dir string, maxFileSize int64) (*DB, error) {
 	numbers, leftovers, err := listDataFiles(dir)
 	if err != nil {
 		return nil, err
@@ -173,16 +203,20 @@ func (db *DB) loadOlderDataFiles(numbers []int) (fresh []*hintWriter, err error)
 	return fresh, nil
 }
 
-// Close syncs the newest data file to disk and closes every data file. The
-// store must not be used afterwards: Put, Get and Delete then fail.
-// Closing a store from New does nothing.
+// Close syncs the newest data file to disk, closes every data file and
+// gives up the lock on the directory, so that the store can be opened
+// again. The store must not be used afterwards: Put, Get and Delete then
+// fail. Closing a store from New does nothing.
 func (db *DB) Close() error {
 	if db.active == nil {
 		return nil
 	}
 	db.closed = true
 	db.closeReaders()
-	return db.active.close()
+	err := db.active.close()
+	// Last, so that the next Open finds the data file synced and closed.
+	db.lock.release()
+	return err
 }
 
 // closeReaders closes the older data files that are open for reading.
