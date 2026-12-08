@@ -1,7 +1,6 @@
 package minikv
 
 import (
-	"bytes"
 	"cmp"
 	"slices"
 )
@@ -27,11 +26,27 @@ func (l location) recordSize(key []byte) int64 {
 // record that has its current value. The values themselves stay in the data
 // files.
 //
-// The store reaches the keys only through these methods, so that the map
-// can give way to an ordered structure when range scans need one.
+// The store reaches the keys only through these methods, so that the way
+// the keys are kept in order can change without the store noticing.
 type index struct {
 	locations map[string]location
+
+	// sorted is every key in byte order, as the index was when the keys
+	// were last asked for in order. It does not exist until then, which
+	// ordered says, so that filling the index in Open costs nothing extra.
+	// It is never changed once made, only replaced by a new slice.
+	sorted  []string
+	ordered bool
+	// pending is every key that was added to locations or removed from it
+	// since sorted was made, in no order, and as often as that happened.
+	// It says which keys to look at, not what happened to them: whether a
+	// key belongs in sorted is what locations says.
+	pending []string
 }
+
+// pendingSlack is how many keys pending may hold beyond the number in
+// sorted before both are dropped. See changed.
+const pendingSlack = 1024
 
 func newIndex() *index {
 	return &index{locations: make(map[string]location)}
@@ -47,12 +62,82 @@ func (ix *index) get(key []byte) (location, bool) {
 // put makes l the location of the record of key, whether or not key was in
 // the index.
 func (ix *index) put(key []byte, l location) {
-	ix.locations[string(key)] = l
+	ix.putString(string(key), l)
+}
+
+func (ix *index) putString(key string, l location) {
+	n := len(ix.locations)
+	ix.locations[key] = l
+	if len(ix.locations) != n {
+		// The map took this string as its key, so pending and later
+		// sorted share its bytes.
+		ix.changed(key)
+	}
 }
 
 // remove takes key out of the index. A key that is not there is left so.
 func (ix *index) remove(key []byte) {
+	n := len(ix.locations)
 	delete(ix.locations, string(key))
+	if len(ix.locations) != n && ix.ordered {
+		ix.changed(string(key))
+	}
+}
+
+// changed notes that key was added to locations or removed from it.
+func (ix *index) changed(key string) {
+	if !ix.ordered {
+		return
+	}
+	// A key that is put and deleted over and over is noted every time.
+	// Once pending is longer than sorted, sorting every key again costs
+	// little more than sorting pending and merging it, so both go and
+	// the next call of inOrder starts over. That keeps pending from
+	// growing without end in a store whose keys are not listed again.
+	if len(ix.pending) >= len(ix.sorted)+pendingSlack {
+		ix.sorted, ix.pending, ix.ordered = nil, nil, false
+		return
+	}
+	ix.pending = append(ix.pending, key)
+}
+
+// inOrder returns every key in byte order. The caller must not change the
+// result, which stays as it is when the index changes later.
+func (ix *index) inOrder() []string {
+	if !ix.ordered {
+		sorted := make([]string, 0, len(ix.locations))
+		for key := range ix.locations {
+			sorted = append(sorted, key)
+		}
+		slices.Sort(sorted)
+		ix.sorted, ix.pending, ix.ordered = sorted, nil, true
+		return ix.sorted
+	}
+	if len(ix.pending) == 0 {
+		return ix.sorted
+	}
+
+	slices.Sort(ix.pending)
+	pending := slices.Compact(ix.pending)
+	merged := make([]string, 0, len(ix.sorted)+len(pending))
+	rest := ix.sorted
+	for _, key := range pending {
+		// Everything below key stays, in one copy.
+		i, found := slices.BinarySearch(rest, key)
+		merged = append(merged, rest[:i]...)
+		rest = rest[i:]
+		if found {
+			rest = rest[1:]
+		}
+		if _, ok := ix.locations[key]; ok {
+			merged = append(merged, key)
+		}
+	}
+	merged = append(merged, rest...)
+	ix.sorted = merged
+	clear(ix.pending)
+	ix.pending = ix.pending[:0]
+	return ix.sorted
 }
 
 // indexEntry is a key with the location of its record.
@@ -91,16 +176,33 @@ func (ix *index) before(file int) []indexEntry {
 // its key.
 func (ix *index) set(entries []indexEntry) {
 	for _, entry := range entries {
-		ix.locations[entry.key] = entry.at
+		ix.putString(entry.key, entry.at)
 	}
+}
+
+// between returns the keys from start up to but not including end, in byte
+// order. An empty start stands for the first key and an empty end for no
+// end. The caller must not change the result, which stays as it is when
+// the index changes later.
+func (ix *index) between(start, end []byte) []string {
+	keys := ix.inOrder()
+	if len(end) > 0 {
+		i, _ := slices.BinarySearch(keys, string(end))
+		keys = keys[:i]
+	}
+	if len(start) > 0 {
+		i, _ := slices.BinarySearch(keys, string(start))
+		keys = keys[i:]
+	}
+	return keys
 }
 
 // keys returns a copy of every key, sorted in byte order.
 func (ix *index) keys() [][]byte {
-	keys := make([][]byte, 0, len(ix.locations))
-	for key := range ix.locations {
-		keys = append(keys, []byte(key))
+	sorted := ix.inOrder()
+	keys := make([][]byte, len(sorted))
+	for i, key := range sorted {
+		keys[i] = []byte(key)
 	}
-	slices.SortFunc(keys, bytes.Compare)
 	return keys
 }

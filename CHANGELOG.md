@@ -1,5 +1,174 @@
 # Changelog
 
+## 2026-12-08: end of the day, after scans
+
+The store got range scans, in the two steps recorded below this entry: the index keeps its keys in order, and `Scan` goes through the keys between two bounds with their values. This entry closes the session; it adds no code.
+
+### State at the end of the day
+
+- The index keeps a sorted slice of its keys beside the map, made the first time the keys are asked for in order. Keys that come or go after that wait in a pending list, which the next listing or scan merges in. `Open`, `Get` and `Put` cost what they did.
+- `Keys` reads from that slice instead of sorting on every call: 15 to 18 ms for 160,000 keys where it took 67 to 71 ms.
+- `Scan(start, end, visit)` calls `visit` for every key from `start` up to but not including `end`, in byte order, with its value. It works in a store from `Open` and in one from `New`, forward only and without a limit. Each key costs one read, 1.0 to 4.3 µs with the files in the operating system's cache.
+- Not built from Stage 6: a limit, a scan backwards, a scan by prefix, and the shell command.
+- Still missing from v1, as before: the directory lock, the sync modes, safety for concurrent use, and stopping after a write that fails part-way.
+- Nothing from this session is committed.
+
+### Decided
+
+- **The callback and the bounds of `Scan` are settled**: confirmed after the entry below, which still calls them not settled. Start included, end left out, an empty or nil bound is no bound, and `visit` returns false to stop.
+- **What a scan sees of writes stays as built and is not settled**: the keys the store held when the scan started, each with the value stored when the scan comes to it. That is tested for writes from inside `visit`; there are no others until the store is safe for concurrent use.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 149 tests, in about 42 s. One more run without the race detector passes too, in about 27 s. Nothing failed, so nothing needed fixing.
+- `go vet ./...` (also for macOS) and `gofmt -l .` are clean, and `cmd/minikv` builds.
+- The fuzzers were not run beyond their saved inputs, which `go test` runs. `Open` changed only in what the index does with a key.
+- `BenchmarkScan`, `BenchmarkGet` and the index benchmarks ran earlier today; the others were not run.
+- `scratch/` and `bin/` are gone again.
+
+### Found
+
+Things that came up during the session and are not dealt with. All are items in `FEATURES.md` now.
+
+- **The sorted slice does not always share a key's bytes with the map.** A key that is put again after the slice was made is kept twice, because Go's map takes the string of the newest put as its key.
+- **`Keys` and `Scan` change the store**: they bring the sorted keys up to date, and `Scan` opens file handles as `Get` does. Both need care when the store is made safe for concurrent use.
+- **What is left of `Keys` is copying every key** for the caller, one allocation each.
+- **The merge of new keys is a pass over the whole slice**, 2 to 3 ms for one new key into 160,000. Nothing larger was measured. A skip list is the way out if it matters.
+- **The limit of the pending list**, 1,024 keys more than the slice holds, was picked and not measured.
+- **A scan reads once for each key.** It was only measured from the cache and on a store whose keys were put in key order, which is its best case.
+- **A store from `New`** sorts on every `Keys` and every `Scan`.
+- **`go test` writes outside the repository unless `TMPDIR` and `GOTMPDIR` point into `scratch/`.** The first test runs of this session went without them and used `/tmp` for their directories, which they removed. `/tmp` also holds two test directories and a build directory from 2026-12-07, 23:22 to 23:23 UTC, which a run before this session's first left behind; they were not touched.
+- **`DESIGN.md` still describes the plan in four places**: its first line, compaction and hint files under "Not in v1", the crash in the middle of a merge under Open, and `lock.go` in the repository layout.
+- **A test that passed for the wrong reason.** Without the check for a closed store inside the loop of `Scan`, a scan went on reading from the older files after `visit` had closed the store. The test closed the store where the next key was in the newest file, whose read fails by itself. It now closes at both places.
+
+### Changed
+
+- `FEATURES.md`: the scan API ticked in Stage 6; the items for the points under Found, in Stages 0, 1, 3 and 6.
+- `DESIGN.md` (Range scans, Open): the callback and the bounds are settled.
+
+## 2026-12-08: `Scan`
+
+Later the same day as the entry below. The store can now give back the keys between two bounds in order, with their values. Forward only, and without a limit.
+
+### Added
+
+- **`Scan(start, end []byte, visit func(key, value []byte) bool) error`** (`db.go`). It calls `visit` for every key from `start` up to but not including `end`, in byte order, with the value stored under it, and stops early when `visit` returns false. It works in a store from `Open` and in one from `New`.
+- **The index gives the keys between two bounds** (`index.go`): two binary searches in its sorted slice.
+- **Tests** (`scan_test.go`, `db_test.go`). The model test now scans between two random bounds in a tenth of its steps and scans the whole store after every reopen and merge, on a store in memory, on disk, across files and with merges. 24 pairs of bounds over eight keys, among them the empty key, `a` beside `a\x00`, and `\xff`, on both kinds of store, as written, reopened, merged, and merged and reopened. An empty store. Stopping at each key. The slices that `visit` gets can be changed, grown and kept. A `visit` that deletes the key it is at and keys to come, puts keys before, between and after, replaces a value, deletes a key and puts it back, lists the keys, scans, and merges. A flipped byte at every position of each of three records ends the scan with an error that names the file and the offset, after the keys before it; scans that stop short of the record or start after it are not affected. A data file that is gone. A closed store, and a store that `visit` closes, with the next key in an older file and in the newest. 300 one-record files, more than may stay open.
+- Each of these makes a test fail: taking the end key in, leaving the start key out, ignoring either bound, leaving out either check for a closed store, not skipping a key that was deleted, ignoring what `visit` returns, going on after a record that cannot be read, taking the keys as they are at each step instead of as they were at the start, and in a store from `New` also not sorting and not copying the value.
+- **`BenchmarkScan`** (`bench_test.go`): every key of the benchmark store, and 100 keys from a key picked at random.
+
+### Decided
+
+Made while building, since only the bounds, the direction and the missing limit were given. `DESIGN.md` has them under Range scans as not settled.
+
+- **A callback, not an iterator.** The error that `Scan` returns is then the store's own, and nothing has to be closed.
+- **The start key is included and the end key is not.** An empty or nil bound is no bound on that side. A start that is not below the end visits nothing.
+- **A scan goes through the keys that the store held when it started, and gives each the value that is stored when it comes to the key.** A key that `visit` puts is not visited; one that it deletes ahead of the scan is left out. This covers writes from inside `visit` only: the store is not safe for concurrent use.
+- **A record that cannot be read or is damaged ends the scan** with the error `Get` would give. It is not skipped.
+- **`visit` gets copies**, as `Get` and `Keys` return copies.
+- **A closed store** fails with an error that wraps `os.ErrClosed`, as `Get` does, also for bounds with nothing between them.
+
+### Measured
+
+`BenchmarkScan` on the benchmark store: 24 MiB of records whose keys were put in key order, read from the operating system's cache. Three runs of one second each, with 73% to 82% of the CPU idle. `BenchmarkGet` of random keys ran alongside for comparison.
+
+| Values | Scan of every key | Each key | Each key, scan of 100 | `Get` of a random key |
+|---|---|---|---|---|
+| 128 bytes | 163 to 174 ms | 1.0 to 1.1 µs | 1.0 to 1.1 µs | 1.5 to 1.7 µs |
+| 1,024 bytes | 47 to 54 ms | 1.9 to 2.3 µs | 1.9 to 2.2 µs | 3.8 to 4.5 µs |
+| 4,096 bytes | 21 to 26 ms | 3.5 to 4.3 µs | 4.0 to 4.2 µs | 4.1 to 5.8 µs |
+
+- A scan costs the same for each key whether it visits 100 or all of them, so finding the start does not show.
+- Each key costs between half of a `Get` and all of it. The scan reads the records in the order in which they are in the files, which this store makes the best case. Not profiled.
+- Two allocations for each key: the copy of the key and the record.
+
+To repeat it, as in the entry below, with `-test.bench 'Scan|Get'`.
+
+### Changed
+
+- `db_test.go`: the model test takes the bounds of its scans from a random source of their own, so the puts and deletes it makes are the ones it made before.
+- `FEATURES.md` (the summary and Stage 6), `DESIGN.md` (Range scans, Index and reads, Open) and `README.md` updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 149 tests, in about 41 s. `go vet ./...` (also for macOS) and `gofmt -l .` are clean, and `cmd/minikv` builds.
+- The fuzzers were not run beyond their saved inputs.
+- `scratch/` and `bin/` are empty again.
+- Nothing from today is committed.
+
+### Left for later
+
+- **A limit, a scan backwards and a scan by prefix.** A scan from `b` to `c` already visits the keys that begin with `b`.
+- **A shell command.**
+- **One read for each key.** A scan of many small values could read a stretch of a file at once.
+- **Not measured**: a scan with the files read from the disk, and a scan of keys that were put in another order than key order, where the reads jump between the files.
+- **A scan alongside writes from another goroutine**, which waits for the store to be safe for concurrent use.
+
+## 2026-12-08: the index keeps its keys in order
+
+The first step of Stage 6. The index now keeps its keys in byte order once they have been asked for, and `Keys` uses that instead of sorting every key on every call. There is no scan yet. The entry of 2026-12-07 below this one says the merge work is not committed; it has been committed since.
+
+### Added
+
+- **A sorted slice of the keys in the index, with a pending list** (`index.go`). The slice is made the first time the keys are asked for in order, by sorting the keys of the map. After that, a put of a new key or a delete adds the key to an unsorted list, and the next listing sorts that list and merges it into the slice in one pass. An overwrite, a delete of a key that is not there and the new locations from `Merge` add nothing to the list.
+- **`Keys` reads the keys from that slice** in a store from `Open`. It still returns copies.
+- **Tests** (`index_test.go`). Random puts, removes and location updates against a map, with the keys listed after nearly every change, after a few, after hundreds and only at the end, with keys that are prefixes of each other and the empty key. A look inside the index: nothing is sorted or waiting before the first listing; a second listing, an overwrite and a remove of a missing key keep the very same slice; new and removed keys wait until the next listing; the merge leaves the slice of the listing before as it was. A key that was put once is one string in the map and in the slice. One key put and removed 100,000 times, and 50,000 new keys, never leave more waiting than the limit. Changing what `keys` returned changes nothing. The model tests on a store from `Open`, which list the keys in a tenth of their steps between puts, deletes, reopens and merges, pass as they are.
+- Each of these makes a test fail: sorting again on every listing, not noting a put or a remove, leaving the old entry of a key in the slice, putting a removed key back, not dropping repeats from the pending list, not emptying it, merging into the old slice, and taking out the limit.
+- **Benchmarks** of the index alone (`index_test.go`): `BenchmarkIndexFill`, `BenchmarkIndexOverwrite`, `BenchmarkIndexKeys` and `BenchmarkIndexPutThenKeys`.
+
+### Decided
+
+- **The map stays and the slice is beside it**, rather than an ordered structure in place of the map. `Get`, `Put` and `Open` are as they were. Written down in `DESIGN.md` under Range scans, with the reasons against inserting into the slice at each put and against sorting again when a key is added.
+- **A skip list is the way out** if the merge after new keys turns out to cost too much in a large store.
+- **The pending list holds keys, not what happened to them.** At the merge the map says whether each of them is in the store.
+- **The merge makes a new slice** and does not touch the old one, so a scan can later keep walking the keys it started with.
+- **The pending list is bounded**: when it is 1,024 keys longer than the slice, both are dropped and the next listing sorts from the map again. Without that, a store that puts and deletes the same key and never lists its keys again would grow the list without end.
+
+### Measured
+
+The index alone, 160,000 keys of 16 bytes, three runs of one second each before and after the change. The machine was busy, with about half of the CPU idle, which is below the 80% that the other entries waited for, so these are rough.
+
+| | Before | Now |
+|---|---|---|
+| Filling an empty index, as `Open` does | 64 to 65 ms | 64 to 69 ms |
+| Putting a key that the index holds | 531 to 573 ns | 496 to 542 ns |
+| Listing the keys, nothing changed | 67 to 71 ms | 15 to 18 ms |
+| One new key, then listing the keys | 62 to 69 ms | 17 to 21 ms |
+
+- What is left of a listing is copying every key for the caller: 160,001 allocations, as before.
+- The merge of one new key into 160,000 is the difference between the last two rows, 2 to 3 ms, which includes allocating the new slice of 2.5 MB.
+
+To repeat it:
+
+    mkdir -p scratch/tmp bin
+    export TMPDIR=$PWD/scratch/tmp GOTMPDIR=$PWD/scratch/tmp
+    go test -c -o bin/minikv.test .
+    ./bin/minikv.test -test.run '^$' -test.bench Index -test.benchtime 1s -test.count 3
+
+### Found
+
+- **The slice does not always share the bytes of a key with the map.** When a key is put again, Go's map keeps the string of the new put as its key, and the slice still holds the string of the old one. Such a key costs its length once more, on top of the 16 bytes for each key.
+- **`Keys` now changes the store**, as `Get` does with its file handles: it brings the slice up to date. That needs care when the store is made safe for concurrent use.
+
+### Changed
+
+- `index.go`: `set`, which `Merge` uses, goes through the same code as `put`.
+- `FEATURES.md` (Stages 1 and 6) and `DESIGN.md` (a new section, Range scans; Index and reads; Open) updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 138 tests, in about 39 s. `go vet ./...` (also for macOS) and `gofmt -l .` are clean, and `cmd/minikv` builds.
+- The fuzzers were not run beyond their saved inputs.
+- `scratch/` and `bin/` are empty again.
+
+### Left for later
+
+- **A scan**: the API, and what a scan sees when writes happen during it.
+- **A store from `New`** still sorts its keys on every call of `Keys`.
+- **Whether `Keys` should copy every key**, which is now all of its time.
+- **No benchmark of `Put` on a store**, and nothing was measured on a quiet machine.
+
 ## 2026-12-07: end of the day, after merge
 
 A third session on the same day as the entries below. The store got compaction, in the five steps recorded below this entry: `Merge` itself, a test that stops it at every step, syncs that make it safe against a power loss, `Open` removing the temporary files of a merge that died, and a test that a deleted key stays deleted when a merge stops half-way. This entry closes the session; it adds no code.

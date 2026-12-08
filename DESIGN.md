@@ -90,11 +90,12 @@ As built. A store from `Open` holds no values in memory, only the index.
 
 - **An index entry** is the number of the data file, the offset at which the record starts (at its header), and the length of the value. With the key, that gives the size of the record. It is 24 bytes for each key, on top of the key itself.
 - **`Put`** appends the record and then points the key at it. **`Delete`** appends the tombstone and then removes the key from the index. **`Open`** does the same for every record it scans.
+- **`Scan`** reads each value as `Get` does (see Range scans).
 - **`Get` reads the whole record with one `ReadAt`**: header, key and value. It checks the checksum, and that the record is a put of the key with the expected lengths, before returning the value. A record that cannot be read or does not pass is an error that names the file and the offset; the key stays in the index, and other keys are not affected.
 - **Why check on every read:** a record can go bad after `Open` has scanned it, and `Open` does not read an older file that has a hint file at all, so the read is the only place left that sees the bytes. The cost is reading the key along with the value and one CRC-32C.
 - **No cache of values.** Repeated reads of a key are served by the operating system's cache.
 - **File handles.** Records in the newest file are read through the handle that appends to it. An older file is opened for reading the first time `Get` needs it and stays open. At most 128 older files are open at a time; when one more is needed, one of the open ones is closed, picked at random. At the default file size that covers 8 GiB of data before anything is closed.
-- **`Keys`** lists the keys of the index and sorts them on every call.
+- **`Keys`** lists the keys of the index, which keeps them in order once they have been asked for (see Range scans). It still copies every key for the caller.
 - **A store from `New`** has no files, so it keeps its keys and values in a map as before.
 
 ## Hint files
@@ -198,6 +199,38 @@ Not done:
 - **A merge that would drop nothing still copies everything.** `Merge` does not look at how much it would gain.
 - **Nothing starts a merge**, and the shell has no command for it.
 
+## Range scans
+
+As built: the index keeps its keys in order, `Keys` uses that, and `Scan` goes through the keys between two bounds with their values. Forward only and without a limit so far.
+
+### Scan
+
+`Scan(start, end []byte, visit func(key, value []byte) bool) error`. The callback and the bounds are settled. What a scan sees of writes is as built, and open for writes from another goroutine.
+
+- **A callback, not an iterator.** `visit` is called for each key in byte order with its value, and returns false to stop early. The error that `Scan` returns is the store's own: a closed store, or a record that cannot be read. An iterator would need a place for that error and a way to be closed.
+- **`start` is included, `end` is not.** A scan from `b` to `c` visits every key that begins with `b`. An empty or nil bound is no bound on that side. Nothing is lost by that: the empty key is the lowest key, so starting at it is starting at the first key, and ending before it would visit nothing. A `start` that is not below `end` visits nothing and is not an error.
+- **The keys are the ones the store held when the scan started; each value is the one stored when the scan comes to its key.** `visit` may use the store. A key that it puts is not visited, a key that it deletes is left out if the scan has not come to it yet, and a key that it puts again is visited with the new value. This is what the slice gives for nothing: the scan walks the slice it started with, which later changes replace and never touch, and looks each key up in the map. It covers writes that `visit` makes itself. The store is not safe for concurrent use, so there are no others yet.
+- **Each value is read as `Get` reads it**: one `ReadAt` for the record, checked against its checksum. A record that cannot be read or is damaged ends the scan with the error that `Get` would return, which names the file and the offset, after `visit` was called for the keys before it. It is not skipped.
+- **`visit` gets copies** of the key and the value, as `Get` and `Keys` return copies.
+- **A store from `New`** collects the keys between the bounds from its map and sorts them, on every scan.
+- **Measured** on the benchmark store (24 MiB, files in the operating system's cache, keys put in key order): about 1.0 to 1.1 µs for each key with 128-byte values, 1.9 to 2.3 µs with 1,024-byte values and 3.5 to 4.3 µs with 4,096-byte values, the same for a scan of 100 keys as for a scan of them all, so finding the start does not show. A `Get` of a random key took 1.5 to 1.7, 3.8 to 4.5 and 4.1 to 5.8 µs in the same run: a scan costs between half of that and all of it for each key, with the records read in the order of the files. Not profiled.
+
+Not done: a limit, a scan backwards, a scan by prefix, and a shell command.
+
+### The order of the keys
+
+- **The map stays, with a sorted slice of the keys beside it.** `Get`, `Put` and `Open` use the map as before. The slice is built the first time the keys are asked for in order, by sorting them, so a store that never lists its keys pays nothing, and neither does `Open`.
+- **Changes to the set of keys wait in a pending list.** Once the slice exists, a put of a new key or a delete adds the key to a small unsorted list; an overwrite changes nothing. The next listing sorts that list and merges it into the slice in one pass. A scan finds its bounds with two binary searches and walks the slice between them.
+- **The pending list says which keys to look at, not what happened to them.** Whether a key belongs in the slice is what the map says at the merge, so a key that was deleted and put again, or put and deleted, needs no special case.
+- **The merge makes a new slice** and leaves the old one as it was, so that a scan goes on walking the keys it started with.
+- **The pending list is bounded.** A key that is put and deleted over and over is noted every time. When the list is 1,024 keys longer than the slice, both are dropped and the next listing sorts from the map again, which by then costs little more than the merge would.
+- **Memory.** 16 bytes for each key: the slice holds the same strings as the map. A key that is put again after the slice was made is the exception, because Go's map then keeps the bytes of the new put and the slice those of the old one, so such a key costs its length once more.
+- **Not inserted into the slice at each put.** That would shift half the slice on average for every new key, listed or not, and loading keys in random order would be quadratic.
+- **Not sorted again for each listing, and not thrown away when a key is added.** A loop of a put and a listing would sort every key each time.
+- **The way out is a skip list.** A listing that follows new keys in a large store pays one pass over the whole slice. If that turns out to matter, a skip list takes the place of the slice behind the index type, at the cost of a node for each key and a slower `Open`. The files on disk do not change either way.
+- **Measured** on the index alone, with 160,000 keys of 16 bytes, on a busy machine: listing the keys takes 15 to 18 ms where it took 67 to 71 ms, and a new key followed by a listing 17 to 21 ms where it took 62 to 69 ms. What is left is copying every key for the caller of `Keys`. Filling the index and overwriting a key cost what they did.
+- **A store from `New`** has no index and still sorts its keys on every call of `Keys`.
+
 ## Durability
 
 - `Put` and `Delete` hand the record to the OS before returning, with no buffering inside minikv. A crash of the program therefore loses nothing; only power loss or a kernel crash can lose writes that were not yet synced.
@@ -244,7 +277,7 @@ The library is package `minikv` at the repository root. The shell lives in `cmd/
 ```
 minikv/
   go.mod              module minikv
-  db.go               Open, Close, Get, Put, Delete, Sync
+  db.go               Open, Close, Get, Put, Delete, Keys, Scan, Sync
   options.go          directory, sync mode, max file size
   record.go           record encoding and checksum
   datafile.go         numbered files, file header, append and read
@@ -301,7 +334,7 @@ Not testable here:
 - **Recovery gaps:** whether to add a checksum over the record header, so a damaged length in the middle of a file is not taken for a torn tail; whether a tail of zeros should be cut off instead of failing `Open`; and how to notice an older file without a hint file that was cut exactly on a record boundary. All three are described under Recovery.
 - **Tombstones for missing keys:** whether `Delete` skips the tombstone when the key is not in the store, now that `Open` reads the file back.
 - **Compaction:** what triggers `Merge`, how a crash in the middle is recovered, whether a merge that would gain nothing is skipped, and how reads and writes go on while it runs. How the merged files are numbered is settled, see Merge.
-- **Range scans:** ordered index or sort on demand, the scan API, and what a scan sees when writes happen during it.
+- **Range scans:** a limit, a scan backwards and a scan by prefix, and what a scan sees of writes from another goroutine once the store allows them. How the keys are kept in order and the scan API, a callback with the end key left out, are settled, see Range scans.
 - **The library API in detail.** Settled: keys and values are `[]byte`, `Get` returns `ErrNotFound` for a missing key, deleting a missing key succeeds, and `Keys` lists every key in byte order. `Open(dir string, options *Options) (*DB, error)` creates the directory if it is missing; `nil` options and the zero value of each field mean the default. Still open: the other error values (the errors from `Open` and `Put`, and from `Get` for a record that is damaged or cannot be read, are plain messages so far), what a store does after `Close` (as built, `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed`, and `Keys` still lists the keys), and whether the in-memory `New()` stays.
-- **Reads and concurrency:** `Get` opens and closes the handles of older files as it goes, so it changes the store's state. When the store becomes safe for concurrent readers, that set of handles needs its own lock, and a handle must not be closed while another reader uses it.
+- **Reads and concurrency:** `Get` opens and closes the handles of older files as it goes, so it changes the store's state. When the store becomes safe for concurrent readers, that set of handles needs its own lock, and a handle must not be closed while another reader uses it. `Keys` changes the store's state too, since it brings the sorted keys of the index up to date, and needs the same care.
 - **Shell input:** whether the shell needs a way to type a key that contains spaces, or a value that is empty or starts or ends with a space.

@@ -361,6 +361,65 @@ func (db *DB) Delete(key []byte) error {
 	return nil
 }
 
+// Scan calls visit for every key from start up to but not including end, in
+// byte order, with the value stored under it. An empty or nil start stands
+// for the first key of the store, and an empty or nil end for no end. Scan
+// stops early when visit returns false. The slices that visit gets are
+// copies that it may keep and modify.
+//
+// visit may use the store. Scan goes through the keys that the store held
+// when Scan was called: a key that visit puts is not visited, a key that it
+// deletes is left out if Scan has not come to it yet, and a value is the
+// one that is stored when Scan comes to its key.
+//
+// In a store from Open, Scan reads each value from its data file as Get
+// does. A record that cannot be read or is no longer what was written ends
+// the scan with an error that names the file and the offset, after visit
+// was called for the keys before it.
+func (db *DB) Scan(start, end []byte, visit func(key, value []byte) bool) error {
+	if db.active == nil {
+		var keys []string
+		for key := range db.values {
+			if key >= string(start) && (len(end) == 0 || key < string(end)) {
+				keys = append(keys, key)
+			}
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
+			value, ok := db.values[key]
+			if !ok {
+				continue
+			}
+			if !visit([]byte(key), bytes.Clone(value)) {
+				break
+			}
+		}
+		return nil
+	}
+	if db.closed {
+		return fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
+	}
+	for _, k := range db.index.between(start, end) {
+		key := []byte(k)
+		l, ok := db.index.get(key)
+		if !ok {
+			continue
+		}
+		// visit may have closed the store.
+		if db.closed {
+			return fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
+		}
+		value, err := db.readValue(key, l)
+		if err != nil {
+			return err
+		}
+		if !visit(key, value) {
+			break
+		}
+	}
+	return nil
+}
+
 // Keys returns every key in the store, sorted in byte order. The result is
 // empty when the store is. The returned slices are copies that the caller
 // may modify.

@@ -258,9 +258,9 @@ func TestAgainstMap(t *testing.T) {
 	runAgainstMap(t, minikv.New(), nil)
 }
 
-// runAgainstMap runs a long random sequence of puts, gets, deletes and key
-// listings against both db, which must be empty, and a plain map, and
-// compares them after every step. With reopen set, it also replaces the
+// runAgainstMap runs a long random sequence of puts, gets, deletes, key
+// listings and scans against both db, which must be empty, and a plain map,
+// and compares them after every step. With reopen set, it also replaces the
 // store at random moments by the one reopen returns for it, and compares
 // everything again. It returns the store it ended with and the puts and
 // deletes it made, in order.
@@ -271,11 +271,34 @@ func runAgainstMap(t *testing.T, db *minikv.DB, reopen func(*minikv.DB) *minikv.
 	model := make(map[string][]byte)
 	var writes []record
 
-	// checkAll compares the key listing and every key the sequence can
-	// use, so that deleted keys are checked as well as live ones.
+	// The bounds of the scans come from a source of their own, so that
+	// the puts and deletes are the ones they were before there were scans.
+	scanRng := rand.New(rand.NewSource(seed + 1))
+	randomBound := func() []byte {
+		switch n := scanRng.Intn(70); {
+		case n < 55:
+			// A key that the sequence can use, or one past them all.
+			return []byte(fmt.Sprintf("key-%d", n))
+		case n < 60:
+			// Between two of them.
+			return []byte(fmt.Sprintf("key-%d5", n-55))
+		case n < 62:
+			return []byte("a")
+		case n < 64:
+			return []byte("z")
+		case n < 67:
+			return []byte{}
+		}
+		return nil
+	}
+
+	// checkAll compares the key listing, a scan of the whole store and
+	// every key the sequence can use, so that deleted keys are checked as
+	// well as live ones.
 	checkAll := func(when string) {
 		t.Helper()
 		wantKeys(t, db, sortedKeys(model)...)
+		wantScanOfModel(t, db, nil, nil, model, fmt.Sprintf("seed %d, %s", seed, when))
 		for i := 0; i < 50; i++ {
 			key := fmt.Sprintf("key-%d", i)
 			got, err := db.Get([]byte(key))
@@ -324,6 +347,9 @@ func runAgainstMap(t *testing.T, db *minikv.DB, reopen func(*minikv.DB) *minikv.
 			continue
 		case op < 7:
 			wantKeys(t, db, sortedKeys(model)...)
+			continue
+		case op == 9:
+			wantScanOfModel(t, db, randomBound(), randomBound(), model, fmt.Sprintf("seed %d step %d", seed, step))
 			continue
 		}
 

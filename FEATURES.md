@@ -1,6 +1,6 @@
 # minikv features
 
-Everything planned, in the order it gets built. As of 2026-12-07 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. `Merge` rewrites the data files that are full so that they hold only the current value of each key; it runs when the program calls it. A program that dies in the middle of it, or a power loss, leaves a directory that opens as the same store; both are tested step by step, the power loss by leaving out changes that were not synced yet. `Open` removes the temporary files that such a merge leaves behind. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
+Everything planned, in the order it gets built. As of 2026-12-08 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. `Scan` goes through the keys from a start key up to an end key in byte order, with their values. `Merge` rewrites the data files that are full so that they hold only the current value of each key; it runs when the program calls it. A program that dies in the middle of it, or a power loss, leaves a directory that opens as the same store; both are tested step by step, the power loss by leaving out changes that were not synced yet. `Open` removes the temporary files that such a merge leaves behind. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
 
 Stages 1 to 3 are v1. Stages 4 to 6 come after it.
 
@@ -30,8 +30,9 @@ Still to settle before the store goes on disk:
 - [x] Default maximum file size: 64 MiB
 - [ ] Whether an empty key is allowed (the in-memory store accepts one)
 - [x] How `Open` takes its options: `Open(dir, *Options)`, where `nil` and zero fields mean the defaults
-- [ ] The rest of the library API: the other error values, and what a store does after `Close` (as built: `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed` and `Keys` still lists the keys; a record that `Get` finds damaged is a plain error message, not an error value; `Merge` on a closed store fails in the same way, and does nothing in a store from `New`)
-- [ ] Whether the in-memory `New()` stays once `Open` exists (it does for now, with its own map of values, so `Put`, `Get`, `Delete` and `Keys` each have two paths)
+- [ ] The rest of the library API: the other error values, and what a store does after `Close` (as built: `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed` and `Keys` still lists the keys; a record that `Get` finds damaged is a plain error message, not an error value; `Merge` and `Scan` on a closed store fail in the same way, and `Merge` does nothing in a store from `New`)
+- [ ] Whether the in-memory `New()` stays once `Open` exists (it does for now, with its own map of values, so `Put`, `Get`, `Delete`, `Keys` and `Scan` each have two paths)
+- [ ] `DESIGN.md` brought up to date where it still describes the plan and not what was built: its first line ("before any code"), compaction and hint files under "Not in v1", the crash in the middle of a merge under Open, which the Merge section settles, and `lock.go` in the repository layout, which does not exist yet
 
 ## Stage 1: core store (v1)
 
@@ -67,7 +68,7 @@ Still to build, on disk:
 - [ ] Design: whether a tail of zeros is cut off instead of failing `Open`
 - [ ] Directory lock: a second `Open` on the same directory is refused (it matters more now: `Open` removes temporary files, so a second process that opens the directory while the first one merges takes that merge's files away and makes it fail, and two processes that merge at once are not thought through at all)
 - [ ] `Close` syncs and releases the lock (it syncs and closes the data file; there is no lock yet)
-- [ ] Safe for concurrent readers with one writer (`Get` now opens and closes handles of older files, which needs a lock of its own)
+- [ ] Safe for concurrent readers with one writer (`Get` now opens and closes handles of older files, which needs a lock of its own; `Keys` and `Scan` now bring the sorted keys of the index up to date, so they change the store as well, and `Scan` opens handles as `Get` does)
 - [ ] Design: a way to check every record of the store on request. `Open` no longer reads older data files that have a hint file, so a record damaged in place is only found when `Get` reads it, and one that was overwritten or deleted later not at all
 - [ ] Design: whether values that are read often should be kept in memory. `Get` from the file takes 1.6 to 4.5 µs with the file in the operating system's cache, two to two and a half times what the copy from memory took
 - [ ] File access behind a small internal interface, for fault injection in tests (`Merge` has a function that it calls between its steps and after its syncs, which only tests set; the interface would replace it, and let a test see the `fsync` calls and make one fail)
@@ -140,6 +141,7 @@ Tests:
 - [ ] Benchmarks cap the data they write, since an unsynced write benchmark fills over 100 MB in a second (the startup benchmarks hold about 24 MiB of records at a time, about 30 MB with the hint files; `BenchmarkMerge` holds the old and the new files at once, about 60 MB at the most)
 - [ ] `Get` measured with the data files out of the operating system's cache (only measured from the cache)
 - [ ] Startup and rollover measured with data files of the default 64 MiB (the benchmark store has 4 MiB files, because `scratch/` may hold 40 MB; the same goes for `Merge`)
+- [ ] A way to run the tests that keeps their files inside the repository by itself. `go test` puts the directories of `t.TempDir()` and its own build files under `/tmp` unless `TMPDIR` and `GOTMPDIR` point into `scratch/`, as the benchmark instructions in `CHANGELOG.md` set them; a test run that is killed leaves them there
 - [ ] A repeatable way to take benchmark numbers on this machine, which is shared: runs made while it is busy take two to four times as long. So far by hand, keeping only runs that start with 80% to 90% of the CPU idle
 
 ## Stage 4: compaction (after v1)
@@ -228,15 +230,28 @@ Tests:
 
 Bitcask has no range scans, because its index is a hash table. Adding them changes the in-memory index only, not the files on disk.
 
-- [ ] Design: keep the index ordered, or sort keys when a scan is requested (`Keys` sorts on every call today)
-- [ ] Design: scan API (start and end keys, limit, iterator or callback)
-- [ ] Design: what a scan sees when writes happen during it
-- [ ] `Scan` returns keys in order between a start and an end key
+- [x] Design: keep the index ordered, or sort keys when a scan is requested: the map stays, with a sorted slice of the keys beside it and a pending list of the keys that came or went, merged in when the keys are next asked for; a skip list is the way out if that merge turns out to cost too much
+- [x] The index keeps its keys in order that way, from the first time they are asked for, and `Keys` uses it instead of sorting on every call
+- [ ] `Keys` in a store from `New` still sorts on every call, and `Scan` sorts the keys between its bounds on every call (it has no index)
+- [ ] Design: whether `Keys` should copy every key. With the sort gone the copies are all of its time: 15 to 18 ms for 160,000 keys, one allocation for each
+- [x] Design: scan API (start and end keys, limit, iterator or callback): a callback, `Scan(start, end, visit)`, with the start key included and the end key left out; an empty or nil bound is no bound; `visit` returns false to stop. The limit is an item of its own below
+- [ ] Design: what a scan sees when writes happen during it (as built, for writes that `visit` makes itself: the keys that the store held when the scan started, each with the value that is stored when the scan comes to it; writes from another goroutine have to wait until the store is safe for concurrent use)
+- [x] `Scan` returns keys in order between a start and an end key, with their values, in a store from `Open` and in one from `New`
+- [x] A record that cannot be read or is damaged ends the scan with an error that names the file and the offset
+- [ ] A limit on the number of keys that a scan visits (`visit` can stop the scan itself)
+- [ ] A scan backwards, from the end key to the start key
+- [ ] Design: whether the merge of new keys into the sorted slice costs too much in a large store, and the skip list that would take its place. One new key into 160,000 takes 2 to 3 ms, a pass over the whole slice with a new slice of 2.5 MB; nothing larger was measured
+- [ ] Design: the limit of the pending list, 1,024 keys more than the slice holds, after which both are dropped and the keys are sorted from the map again. Picked, not measured
+- [ ] Design: the memory of the sorted keys. A key that is put again after the slice was made is kept twice, once by the map and once by the slice, because Go's map takes the string of the newest put as its key
+- [ ] Design: read the values of a scan with fewer reads. Each key costs one `ReadAt`, as a `Get` does: 1.0 to 4.3 µs with the files in the operating system's cache
 - [ ] Prefix scan
 - [ ] Shell command `scan`
 
 Tests:
 
-- [ ] Scans added to the model test, compared against the sorted keys of the map
-- [ ] Scan running alongside writes under `-race`
-- [ ] Benchmark of put and get before and after the index change
+- [x] Scans added to the model test, compared against the sorted keys of the map (a tenth of the steps scan between two random bounds, and the whole store is scanned after every reopen and merge)
+- [x] The bounds, on both kinds of store, as written, reopened and merged; stopping early; copies; a store that `visit` changes or closes; a damaged record and a missing file; more older files than may stay open (`scan_test.go`)
+- [x] Benchmark of `Scan`, with the files in the cache and the keys in the order of the files (`BenchmarkScan`: every key, and 100 keys from a random start, with the files in the operating system's cache and the keys in the order of the files; not from the disk, and not with keys that were put in another order)
+- [ ] Scan running alongside writes under `-race` (not possible yet: the store is not safe for concurrent use; writes from inside `visit` are tested)
+- [ ] `Scan` measured with the data files out of the operating system's cache, and on a store whose keys were not put in key order, where the reads jump between the files
+- [ ] Benchmark of put and get before and after the index change (taken on the index alone: filling it, overwriting a key, listing the keys, and a new key followed by a listing, see `CHANGELOG.md` under 2026-12-08; `Get` does not touch the new code; there is still no benchmark of `Put` on a store)

@@ -98,6 +98,49 @@ func BenchmarkGet(b *testing.B) {
 	}
 }
 
+// BenchmarkScan measures Scan on the store that BenchmarkOpen opens, for
+// the same three value sizes: over every key, and over 100 keys from a key
+// picked at random. The data files are in the operating system's cache.
+// The keys of that store were put in key order, so a scan reads the records
+// in the order in which they are in the files.
+func BenchmarkScan(b *testing.B) {
+	for _, valueSize := range []int{128, 1024, 4096} {
+		b.Run(fmt.Sprintf("value=%d", valueSize), func(b *testing.B) {
+			dir := b.TempDir()
+			records, _, _ := fillBenchStore(b, dir, valueSize)
+			db, err := minikv.Open(dir, &minikv.Options{MaxFileSize: benchOpenMaxFileSize})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+
+			for _, n := range []int{records, 100} {
+				name := "all"
+				if n != records {
+					name = fmt.Sprintf("keys=%d", n)
+				}
+				b.Run(name, func(b *testing.B) {
+					random := rand.New(rand.NewPCG(1, 2))
+					visited := 0
+					b.ReportAllocs()
+					for b.Loop() {
+						seen := 0
+						err := db.Scan(benchKey(random.IntN(records-n+1)), nil, func(key, value []byte) bool {
+							seen++
+							return seen < n
+						})
+						if err != nil || seen != n {
+							b.Fatalf("Scan visited %d keys and returned the error %v; want %d keys", seen, err, n)
+						}
+						visited += seen
+					}
+					b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(visited), "ns/key")
+				})
+			}
+		})
+	}
+}
+
 // evictBenchStore drops the data files in dir from the operating system's
 // cache, and skips the benchmark if they cannot be dropped: on another
 // system than Linux, or on a filesystem that lives in memory.

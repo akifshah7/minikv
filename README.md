@@ -1,6 +1,6 @@
 # minikv
 
-A small embedded key-value store in Go that keeps its data in an append-only log, in the spirit of Bitcask. So far the library has `Put`, `Get`, `Delete`, `Keys` and `Merge` (`db.go`, `merge.go`), and the shell has `put`, `get`, `delete` and `keys`. A store from `minikv.Open(dir, nil)` appends a record to `dir/000001.data` for every `Put` and `Delete`, starts `000002.data` and so on when a file is full, and reads the files back when the directory is opened again, so it holds what earlier sessions left. Only the keys are kept in memory, each with the place of its record in the files; `Get` reads the value from the file. The shell uses such a store when it is started with `-dir`. The file format is in [DESIGN.md](DESIGN.md).
+A small embedded key-value store in Go that keeps its data in an append-only log, in the spirit of Bitcask. So far the library has `Put`, `Get`, `Delete`, `Keys`, `Scan` and `Merge` (`db.go`, `merge.go`), and the shell has `put`, `get`, `delete` and `keys`. A store from `minikv.Open(dir, nil)` appends a record to `dir/000001.data` for every `Put` and `Delete`, starts `000002.data` and so on when a file is full, and reads the files back when the directory is opened again, so it holds what earlier sessions left. Only the keys are kept in memory, each with the place of its record in the files; `Get` reads the value from the file. The shell uses such a store when it is started with `-dir`. The file format is in [DESIGN.md](DESIGN.md).
 
     go build -o bin/minikv ./cmd/minikv
     ./bin/minikv -dir data
@@ -17,6 +17,8 @@ Next to each data file that is full there is a hint file, `000001.hint` for `000
 In the library the limit is `minikv.Options{MaxFileSize: 60}`, passed to `Open`.
 
 Overwritten values and deleted keys stay in the data files until the program calls `Merge` on the store. It rewrites the data files that are full, which is all but the newest, into files that hold only the current value of each key, numbered from `000001.data`, and removes the old ones. The shell has no command for it yet. If the program dies or the power fails in the middle of a merge, the directory still opens as the same store.
+
+`Scan(start, end, visit)` calls `visit` with each key from `start` up to, but not including, `end`, in byte order, together with its value. An empty or nil bound means no bound on that side, and `visit` returns false to stop early. The shell has no command for it yet.
 
 The shell reads one command per line. The value of a `put` is the rest of the line. Ctrl-D quits.
 
