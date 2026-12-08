@@ -14,7 +14,8 @@ import (
 const lockFileName = "LOCK"
 
 // ErrLocked is the error of an Open, as errors.Is sees it, for a directory
-// whose store is open already.
+// whose store is open already. An Open with Options.ReadOnly does not get
+// it.
 var ErrLocked = errors.New("minikv: the store is already open")
 
 // dirLock is the lock that an open store holds on its directory.

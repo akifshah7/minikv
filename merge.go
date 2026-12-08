@@ -58,6 +58,9 @@ func (db *DB) Merge() error {
 	if db.closed {
 		return fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
 	}
+	if db.readOnly {
+		return ErrReadOnly
+	}
 	numbers, _, err := listDataFiles(db.dir)
 	if err != nil {
 		return err
@@ -302,6 +305,10 @@ func (db *DB) writeMergedFiles(live []indexEntry) (merged []*mergedFile, err err
 		if err != nil {
 			return merged, err
 		}
+		// A batch is whole once it is in an older file, and the other
+		// records of this one may not be kept, or may end up in another
+		// file. The copy stands for itself.
+		makePlain(record)
 
 		// As in appendRecord, except that the next file must not get a
 		// number above that of the file this record comes from.

@@ -25,6 +25,29 @@ var fileHeader = []byte{'M', 'K', 'V', 'D', 0x01}
 type record struct {
 	key, value []byte
 	tombstone  bool
+	// batch is zero for a record that stands for itself, inBatch for a
+	// record of a batch that is not its last, and endsBatch for the last.
+	batch byte
+}
+
+// The flags of a record that say what it is to a batch.
+const (
+	inBatch   = 0x02
+	endsBatch = 0x06
+)
+
+// asBatch returns the records as Write must write them for one batch: each
+// marked as a record of a batch and the last one as its end, unless there
+// is only one.
+func asBatch(records ...record) []record {
+	if len(records) < 2 {
+		return records
+	}
+	for i := range records {
+		records[i].batch = inBatch
+	}
+	records[len(records)-1].batch = endsBatch
+	return records
 }
 
 func putRecord(key, value string) record {
@@ -36,10 +59,16 @@ func tombstone(key string) record {
 }
 
 func (r record) String() string {
+	batch := map[byte]string{inBatch: " (in a batch)", endsBatch: " (ends a batch)"}[r.batch]
 	if r.tombstone {
-		return fmt.Sprintf("delete %q", r.key)
+		return fmt.Sprintf("delete %q%s", r.key, batch)
 	}
-	return fmt.Sprintf("put %q = %q", r.key, r.value)
+	return fmt.Sprintf("put %q = %q%s", r.key, r.value, batch)
+}
+
+// sameRecord reports whether a and b are the same record, flags included.
+func sameRecord(a, b record) bool {
+	return bytes.Equal(a.key, b.key) && bytes.Equal(a.value, b.value) && a.tombstone == b.tombstone && a.batch == b.batch
 }
 
 func mustOpen(t *testing.T, dir string) *minikv.DB {
@@ -86,8 +115,10 @@ func crc32c(data []byte) uint32 {
 
 // readRecords parses the data file at path and returns its records in file
 // order. It fails the test unless the file is a header followed by complete
-// records with correct checksums, no flag set other than the tombstone flag,
-// and no value in a tombstone.
+// records with correct checksums, no flag set other than the tombstone flag
+// and the two batch flags, no value in a tombstone, and no batch that is
+// not complete: after a record of a batch that does not end it comes
+// another record of a batch.
 func readRecords(t *testing.T, path string) []record {
 	t.Helper()
 	data := mustReadFile(t, path)
@@ -111,14 +142,22 @@ func readRecords(t *testing.T, path string) []record {
 			t.Fatalf("%s: record at offset %d has checksum %08x, want %08x", path, offset, got, want)
 		}
 		flags := rest[4]
-		if flags > 1 {
-			t.Fatalf("%s: record at offset %d has flags %02x, want 00 or 01", path, offset, flags)
+		batch := flags &^ 0x01
+		if batch != 0 && batch != inBatch && batch != endsBatch {
+			t.Fatalf("%s: record at offset %d has flags %02x, want 00 or 01, with 02 or 06 for a record of a batch", path, offset, flags)
 		}
-		if flags == 1 && valueLen != 0 {
+		tombstone := flags&0x01 != 0
+		if tombstone && valueLen != 0 {
 			t.Fatalf("%s: tombstone at offset %d has a value of %d bytes", path, offset, valueLen)
 		}
-		records = append(records, record{key: rest[13 : 13+keyLen], value: rest[13+keyLen : size], tombstone: flags == 1})
+		if len(records) > 0 && records[len(records)-1].batch == inBatch && batch == 0 {
+			t.Fatalf("%s: the record at offset %d is not in a batch, and the batch before it has no end", path, offset)
+		}
+		records = append(records, record{key: rest[13 : 13+keyLen], value: rest[13+keyLen : size], tombstone: tombstone, batch: batch})
 		offset += size
+	}
+	if len(records) > 0 && records[len(records)-1].batch == inBatch {
+		t.Fatalf("%s ends in a batch that has no end", path)
 	}
 	return records
 }
@@ -130,7 +169,7 @@ func wantRecords(t *testing.T, path string, want []record) {
 		t.Fatalf("%s holds %d records, want %d", path, len(got), len(want))
 	}
 	for i := range want {
-		if !bytes.Equal(got[i].key, want[i].key) || !bytes.Equal(got[i].value, want[i].value) || got[i].tombstone != want[i].tombstone {
+		if !sameRecord(got[i], want[i]) {
 			t.Fatalf("%s: record %d is %v, want %v", path, i, got[i], want[i])
 		}
 	}

@@ -92,6 +92,25 @@ type dataFile struct {
 	number int
 	// size is the length of the file in bytes.
 	size int64
+	// stopped is nil until a write to the file fails and what it wrote
+	// cannot be taken out of the file again. It is then the error of
+	// every later write: a record behind those bytes would be a record
+	// behind damage.
+	stopped error
+	// stoppedAt is where those bytes start, in a file that is stopped.
+	stoppedAt int64
+	// nextPath is the path of the data file with the next number, in a
+	// store that is open for reading only.
+	nextPath string
+}
+
+// appendFault is what a test makes go wrong in one append to a data file:
+// the write fails with Err once the first Written bytes of the record are
+// in the file, and with Stuck those bytes cannot be removed again.
+type appendFault struct {
+	Err     error
+	Written int
+	Stuck   bool
 }
 
 // createDataFile creates the data file with the given number in dir, which
@@ -116,7 +135,9 @@ func createDataFile(dir string, number int) (*dataFile, error) {
 //
 // Only the newest file can have been cut short by a crash, so only here is
 // that repaired: a header that is incomplete is completed, and a last
-// record that is incomplete or fails its checksum is cut off.
+// record that is incomplete or fails its checksum is cut off. If it is a
+// record of a batch, or the file ends in a batch without its end, the whole
+// batch is cut off: a batch counts together or not at all.
 //
 // A record with a damaged length can look like that too, with all the
 // records after it as a part of it. So nothing is cut off while a good
@@ -131,14 +152,16 @@ func openNewestDataFile(dir string, number int, ix *index) (*dataFile, error) {
 		if err := completeHeader(f); err != nil {
 			return 0, err
 		}
-		end, size, err := replay(f, number, ix, nil)
+		end, whole, size, err := replay(f, number, int64(fileHeaderSize), ix, nil)
 		if err != nil || end == size {
 			return size, err
 		}
-		if at, found, err := findGoodRecord(f, end, size); err != nil {
-			return 0, err
-		} else if found {
-			return 0, fmt.Errorf("corrupt record at offset %d: it is incomplete or fails its checksum, and it is not a write that a crash cut short, because a good record follows it at offset %d", end, at)
+		if whole < size {
+			if at, found, err := findGoodRecord(f, whole, size); err != nil {
+				return 0, err
+			} else if found {
+				return 0, fmt.Errorf("corrupt record at offset %d: it is incomplete or fails its checksum, and it is not a write that a crash cut short, because a good record follows it at offset %d", whole, at)
+			}
 		}
 		return end, f.Truncate(end)
 	}()
@@ -165,10 +188,10 @@ func replayOldDataFile(dir string, number int, ix *index, hints *hintWriter) err
 
 	err = checkHeader(f)
 	if err == nil {
-		var end, size int64
-		end, size, err = replay(f, number, ix, hints)
-		if err == nil && end != size {
-			err = fmt.Errorf("incomplete or corrupt record at offset %d, at the end of a data file that is not the newest", end)
+		var end, whole, size int64
+		end, whole, size, err = replay(f, number, int64(fileHeaderSize), ix, hints)
+		if err == nil {
+			err = notIntact(end, whole, size, "a data file that is not the newest")
 		}
 		if err == nil && hints != nil {
 			hints.finish(size)
@@ -176,6 +199,20 @@ func replayOldDataFile(dir string, number int, ix *index, hints *hintWriter) err
 	}
 	if err != nil {
 		return fmt.Errorf("minikv: %s: %w", path, err)
+	}
+	return nil
+}
+
+// notIntact returns the error for a data file that scanRecords returned
+// end, whole and size for and that must not end in a record that is not
+// whole or in a batch without its end, and nil for a file that does not.
+// which says what file that is.
+func notIntact(end, whole, size int64, which string) error {
+	switch {
+	case whole != size:
+		return fmt.Errorf("incomplete or corrupt record at offset %d, at the end of %s", whole, which)
+	case end != size:
+		return fmt.Errorf("the batch that starts at offset %d is not complete, at the end of %s", end, which)
 	}
 	return nil
 }
@@ -226,17 +263,40 @@ func completeHeader(f *os.File) error {
 	return err
 }
 
-// append writes record at the end of the file with a single write and no
-// buffering, so the operating system has all of it when append returns. It
-// returns the offset in the file at which the record starts.
-func (d *dataFile) append(record []byte) (offset int64, err error) {
+// append writes record, which may be the records of a batch one after the
+// other, at the end of the file with a single write and no buffering, so
+// the operating system has all of it when append returns. It returns the
+// offset in the file at which the record starts.
+//
+// If the write fails, append takes what it wrote out of the file again, so
+// that the file is as it was. If that fails too, the file is stopped, and
+// must not be appended to again: DB.appendRecord sees to that.
+//
+// fault is nil, except in tests.
+func (d *dataFile) append(record []byte, fault *appendFault) (offset int64, err error) {
 	offset = d.size
-	n, err := d.f.Write(record)
-	d.size += int64(n)
-	if err != nil {
-		return 0, fmt.Errorf("minikv: %w", err)
+	var n int
+	if fault == nil {
+		n, err = d.f.Write(record)
+	} else if n, err = d.f.Write(record[:fault.Written]); err == nil {
+		err = fault.Err
 	}
-	return offset, nil
+	if err == nil {
+		d.size += int64(n)
+		return offset, nil
+	}
+
+	undoErr := errors.New("a test keeps them there")
+	if fault == nil || !fault.Stuck {
+		undoErr = d.f.Truncate(offset)
+	}
+	if undoErr != nil {
+		d.stoppedAt = offset
+		d.size += int64(n)
+		d.stopped = fmt.Errorf("minikv: %s takes no more writes: an earlier write to it failed and the bytes it left in the file could not be removed. Open cuts them off, so close the store and open it again", d.f.Name())
+		return 0, fmt.Errorf("minikv: %w; the %d bytes it left in the file could not be removed (%v), so the store takes no more writes until it is opened again", err, n, undoErr)
+	}
+	return 0, fmt.Errorf("minikv: %w", err)
 }
 
 // sync flushes the file to disk.

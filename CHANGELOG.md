@@ -1,5 +1,337 @@
 # Changelog
 
+## 2026-12-08: end of the round on batches, readers and checking
+
+The round after the speed round. It began with batches and went on, one request at a time, to a store that is open for reading only next to a writer, a batch from the shell, and a check of every record. The five entries below this one are the changes; this entry closes the round and adds no code.
+
+### State at the end of the round
+
+- **Batches.** `Write` makes the puts and deletes of a `Batch` as one: all of them are in the store afterwards or none, also after a crash in the middle and after a write that fails. In the shell, `batch` starts one, `put` and `delete` are kept in it, and `write` makes them or `cancel` drops them.
+- **Reading next to a writer.** `Options.ReadOnly`, and `-read-only` in the shell, open a store without the lock while another program has it open and writes. Such a store shows what the writer has written by the time of each read, a batch whole or not at all, and reads the files again after a merge. A directory that holds no store yet is an empty one to it; one that does not exist is an error.
+- **Checking.** `Verify`, and `verify` in the shell, read every record of every data file and report the parts that are not good records, with the keys whose values are in them. `Open` does not find those in a data file that has a hint file.
+- **A write that fails part-way** is taken out of the file again, or stops the store if that fails too. That was one of the three things missing from v1 at the end of the speed round. The other two are still missing: the sync modes, and one store for several goroutines.
+- **The format on disk** has two more flags in the record header, for batches, and no new version: a store without batches has the files it had.
+- Nothing from this round is committed.
+
+### Decided
+
+In the order in which they came up; the reasons are in the entries below and in `DESIGN.md`.
+
+- **No new format version for batches**, which was asked about and agreed.
+- **A reader shows the store as it is at each read**, not as it was when it was opened, and pays for it with a look before every read: a `Get` takes about 6 µs in a reader and about 1.5 µs in the writer.
+- **A reader of a directory that does not exist fails.** Asked about and agreed: a path that was mistyped would otherwise read as an empty store for good.
+- **A batch in the shell is several lines**, and one that is open when the input ends is not written.
+- **`Verify` reports parts of files, not records**, since a damaged record does not always say where it ends, and it repairs nothing.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 232 tests, 70 more than at the end of the speed round, in about 65 s. One more run without the race detector passes too, in about 40 s, with no test skipped. Nothing failed, so nothing needed fixing.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- Over the round, 59 changes were made to the finished code one at a time to see that a test fails for each: 10 for batches, 16 for the reader, 4 for the reader of a directory without a store, 9 for the batch in the shell and 20 for `Verify`. Four of them passed every test at first, three in the reader and one in `Verify`, and each got a test.
+- The fuzzers ran for 45 s and 20 s after the batches, and not again beyond their saved inputs, which `go test` runs. No benchmark was run in this round: every number in its entries is from a program that timed itself, by hand.
+- By hand: two shells at once, one writing and one with `-read-only`, also with the reader started first on an empty directory; a batch in one shell watched from the other, and the writing shell killed with a batch open; `verify` on a store with a flipped byte.
+- `scratch/` is empty again and `bin/` holds the shell that was built last. `scratch/` went over its 40 MB once, to about 43 MB for a few seconds, during the timing of `Verify`.
+
+### Found
+
+Things that came up during the round and are not dealt with. All are items in `FEATURES.md` now.
+
+- **A data file that is removed while the store is closed is not noticed.** `Open` ignores the hint file that is left without it. The store opens without the keys of that file, and a key whose delete was in it is back with its old value. `Verify` finds nothing wrong. Tried by hand on a store of three files.
+- **A damaged last record in the newest file is a write in progress to a reader.** It shows nothing that the writer writes behind it, without an error, and its `Verify` does not report it.
+- **A reader that has to read the store again fails if the newest file has damage in its middle**, as a read-only `Open` of that store does.
+- **A reader takes an older data file whose time changed for a merge.** Harmless, but it made a test pass or fail by how fast it ran, until the test kept the times.
+- **The shell ends with status 0** after a `verify` that found damage and after an input that ended with a batch open.
+- **Every read of a reader costs three system calls**, and there is no way to look less often.
+- **`Keys` in a reader cannot report a look that failed.**
+- **Two damaged records in a row that the store no longer reads** are one part to `Verify`.
+- **A reader in another program is tested with a writer that is killed between two writes**, not in the middle of one, and no test kills a process that writes batches.
+- **The tests that need `flock` or a second program are not built on Windows**, where a merge would probably fail while a reader has a file open. Only Linux was run.
+- **Timing programs written by hand** do not work out what they will write, which is how `scratch/` went over its limit.
+- **The prompts on a real terminal**, `batch> ` among them, were not looked at.
+
+### Changed
+
+- `FEATURES.md`: its first paragraph says what the store and the shell do now; Stage 2 lists `batch`, `verify` and `-read-only`; the items above are in Stages 2, 3, 5, 8 and 9; and the items on the library API, on a damaged current record, on a hint file that is whole and wrong, on the terminal test and on readers under `-race` say what this round changed for them.
+- `DESIGN.md`, Verify: what a removed data file does to the store.
+
+## 2026-12-08: `Verify` reads every record and says which ones are bad
+
+A store with a flipped byte in a data file that is full opens without a word, since `Open` reads the hint file of such a file and not its records, and only the `Get` of that one key fails. `Verify`, and `verify` in the shell, read every record of every data file and report the parts that are not good records, with the keys whose values are in them.
+
+### Added
+
+- **`Verify`** (`verify.go`) returns a `Verification`: the number of data files, the number of good records, and a `Damage` for every part of a file that is not a good record, in file and offset order. A `Damage` has the path of the file, the offset and size of the part, what is wrong with it, and the keys whose values are in it, which are the keys that `Get` fails for. It checks what `Open` checks in a record that it scans: the checksum, the flags, no value in a delete.
+- **Records that the store no longer reads are checked too**: values that were replaced, and the records of deletes. A part with only those has no keys.
+- **A key whose record is good but not where the store has it** is reported with the place where the store looks. Every key of the index must have been seen as a good record at its place; those that were not and are in no damaged part are read one by one.
+- **A data file whose header is damaged, or that is gone, with the store open** is one part with every key that the store reads from it.
+- **In a store that is open for reading only**, `Verify` looks at what the writer has done first. If it finds damage and the files are not the ones it knows, it reads the store again and starts over, since a merge moves records. If the damage keeps the store from being read again, what was found stands.
+- **Shell: `verify`** (`cmd/minikv/shell.go`) writes two lines for every bad part, where it is with what is wrong and which values are in it, with at most ten keys by name, and a line that sums up: `OK, 7 records in 2 data files, all good`, or `1 bad part, 1 value cannot be read; 6 records in 2 data files are good`. It is in the banners and in the answer to an unknown command, and works with `-read-only` and in a batch.
+
+### Decided
+
+- **Every record, not every key.** A damaged record that nothing reads loses nothing today, but `Open` fails on it once the hint file is gone, so it is worth knowing.
+- **Parts, not records.** A record whose lengths may be damaged does not say where it ends. Its lengths are taken to be right when the index has a record of that key and size there, when the file ends where they say, or when a good record starts where they say. Otherwise the part runs to the next good record, found with the search that `Open` has for telling damage from a torn write, and no further than the next record that the index has. Two damaged records that follow each other and that the store no longer reads come out as one part.
+- **Damage is not an error.** `Verify` returns an error for a store that is closed and for a file that cannot be read; what it finds is in the result. The shell ends with status 0 as after any command.
+- **Nothing is repaired or changed**, and the hint files are not checked: `Open` checks those.
+- **The newest file is read as far as the store has written it.** A write that failed and could not be removed is not read, for which a data file now notes where those bytes start (`stoppedAt` in `datafile.go`).
+- **To a reader, a last record of the newest file that is not whole is still a write in progress**, so its `Verify` does not report it. The writer's does.
+
+### Measured
+
+By hand, with a throwaway program in `scratch/` that is gone, on a machine that was not idle (load 1.5): keys and values of 16 bytes, data files of 1 MiB, in the operating system's cache, five runs each in the writer and in a reader.
+
+| Store | `Verify` | `Scan` of every value |
+|---|---|---|
+| 110,000 records, 100,000 keys, 5 files | 20 to 40 ms | 103 ms |
+| 550,000 records, 500,000 keys, 24 files | 167 to 213 ms | 697 ms |
+
+### Changed
+
+- `index` has `len`, `each` and `offsetsIn` (`index.go`).
+- `count` in `shell.go` gives a number with its word in the singular or plural, and `keyCount` uses it.
+- The lists of commands in the banners and after an unknown command end in `verify` (`shell_test.go`, `batch_test.go`, `readonly_test.go`).
+- `DESIGN.md` (new section Verify; Hint files, Shell, Repository layout), `FEATURES.md` (new Stage 9; the item in Stage 1 ticked) and `README.md`, with the output of both cases, updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 232 tests, 16 more than in the entry below, in about 65 s. One more run without the race detector passes too, in about 40 s, with no test skipped.
+- The tests of `Verify` were run 20 more times, and those of the library 10 more times with the race detector. All passed. A first version of the test that flips every byte failed with the race detector and not without: the flips changed the time of the files, a reader took that for a merge, and whether it read the store again depended on how fast the test ran. The flips now leave the time as it was, as a disk that goes bad does, and a test of its own changes it.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- Twenty changes were each made to the finished code, one at a time, and the tests run; each failed at least one test and was taken out again. In `verify.go`: no check of the checksum, of the flags, of a delete with a value; a record's lengths not vouched for by the record behind it, by the index; a part not ended at the next record of the index, at the next good record; no keys for a part; no look for records that are not where the store has them; deletes counted as the record of their key; no second read in a reader after a merge; the error of that read returned in place of the damage; no look at the writer first; no check of the file header; a missing file an error; a size for a missing file; the bytes of a failed write read; a closed store not refused. In the shell: no line with the keys, and every key named. One of them, deletes counted as the record of their key, passed every test at first; `TestVerifyFindsADeleteWhereTheStoreHasAPut` was written for it.
+- By hand, with the shell from `bin/` on a store in `scratch/` that is gone: seven records in two data files; one byte flipped in the value of `b` in the full file. The shell started, `get a` answered, `get b` failed, and `verify` named the 25 bytes at offset 20 and the key `b`, the same with `-read-only`. With a byte of a length flipped in the record of `c`, which was deleted later, it named that part too, without a key. With both bytes back it said that all is good. The output in `README.md` is from that run.
+- The fuzz tests were not run again beyond their saved inputs, and no benchmark was run.
+- `TMPDIR`, `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` pointed into the repository as before. `scratch/` is empty again. It went over its limit of 40 MB once, for a few seconds: the store of 500,000 keys for the timing was about 43 MB with its hint files, which was not worked out before the run. The build cache and the test directories under `bin/` are removed, and `bin/` holds the shell that was built last.
+
+### Left for later
+
+All are items in `FEATURES.md`, Stage 9.
+
+- **A data file that is gone and held no value that the store reads is not missed.** Neither is one that was removed while the store was closed: `Open` ignores a hint file without its data file, the store opens without the keys of that file, and `Verify` finds nothing wrong. Seen while trying `verify` by hand; not changed.
+- **The hint files are not checked**, and batches are not checked as batches.
+- **No repair**, no way to stop early, and no way to verify one file.
+- **Not tested:** a large store, files that are not in the cache, a damaged record with a damaged length whose value holds the bytes of a good record, and the 20 tries of a reader to their end.
+- Nothing is committed.
+
+## 2026-12-08: the shell has commands for a batch
+
+The library has had `Batch` and `Write` since the first entry of this day, and the shell had no way to use them. It has now, so a batch can be tried by hand.
+
+### Added
+
+- **`batch`, `write` and `cancel`** (`cmd/minikv/shell.go`). After `batch`, every `put` and `delete` is kept in a batch and answered with `kept, 2 in the batch`, not `OK`. `write` hands them to the store with one `Write`, which makes all of them or none, and answers `OK, 2 written as one`. `cancel` drops them and says how many.
+- **The prompt is `batch> `** from `batch` to `write` or `cancel`, and the banner and the answer to an unknown command name `batch`. In a batch that answer lists the commands of a batch.
+- **A batch that is open when the input ends is not written**, and the shell says so: `batch dropped at the end of the input, 2 not written`.
+- **`batch` is refused in a shell with `-read-only`**, with the line that `put` gets there.
+
+### Decided
+
+- **Several lines, not one.** The value of a `put` is the rest of its line, so more than one `put` on a line would need a sign between them that no value could then hold.
+- **`get` and `keys` in a batch show the store**, which does not have the batch yet. The library has no reads from a batch, and the shell adds none.
+- **The end of the input does not write the batch.** A script that was cut short must not be made in part. The exit status stays 0, as after any command that was answered with what went wrong.
+- **A `write` that fails keeps the batch**, as `Write` leaves a `Batch` as it is, and says so: `write` tries again, `cancel` drops it.
+- **`write` and `cancel` by those names**: `write` is what the library calls it. Without a batch they are answered with `no batch started: batch starts one`, and a `batch` in a batch with what ends the one that is open.
+- **Whether a store takes writes is asked at `batch`**, by writing an empty batch, which changes nothing. So a read-only shell says no at once and not after the lines were typed.
+
+### Changed
+
+- The shell has a state now, the batch that is open, so `execute` is a method of a `shell` and no longer a function of the store (`shell.go`; three calls in `readonly_test.go`).
+- The list of commands in the banner and after an unknown command ends in `batch` (`shell_test.go`).
+- `DESIGN.md` (Shell, Batches, Repository layout, Open), `FEATURES.md` (Stage 7) and `README.md`, which has a session with a batch, updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 216 tests, 6 more than in the entry below, in about 65 s. One more run without the race detector passes too, in about 40 s, with no test skipped.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- The new tests are in `cmd/minikv/batch_test.go`: ten sessions, the prompt, a batch through the whole program, a `write` on a store that was closed, a read-only shell, and one that reads the data file: the records of a batch of three have the flags of one batch, a batch of one is a plain record, and nothing is in the file before `write`, after `cancel` or after an input that ends in a batch. A reader next to the shell sees the batch at once or not at all.
+- Nine changes were each made to the shell, one at a time, and the tests run; each failed at least one test and was taken out again: a `put` in a batch made at once; a `delete` likewise; `write` that writes nothing; the batch dropped after a `write` that failed; `batch` not refused where the store takes no writes; `cancel` that keeps the batch; the batch written at the end of the input; a `batch` in a batch taken; the batch written twice.
+- By hand, two shells from `bin/` on a store in `scratch/` that is gone, one that writes and one with `-read-only`. With a batch of two puts and a delete open in the first, the second showed the store as before and the data file had its 48 bytes; after `write` the file had 107 and the second showed all three changes. The first was then killed with `kill -9` with another batch open: a new shell found nothing of that batch.
+- The session in `README.md` is what the built shell printed.
+- The fuzz tests were not run again beyond their saved inputs, and no benchmark was run.
+- `TMPDIR`, `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` pointed into the repository as before. `scratch/` is empty again, the build cache and the test directories under `bin/` are removed, and `bin/` holds the shell that was built last.
+
+### Left for later
+
+- **`get` and `keys` that see the batch that is open.** An item in `FEATURES.md`, Stage 7, with reads from a batch in the library.
+- **A key or a value that is too long for a record** is only reported by `write`, which then fails every time, and `cancel` is the way out. The limit is 4 GiB, so no line was made that long.
+- **The prompt on a real terminal** was not looked at: the tests set the flag that a terminal sets.
+- Shell commands for a merge and a scan are still missing. Nothing is committed.
+
+## 2026-12-08: a reader opens a directory that holds no store yet
+
+A follow-up to the entry below, which listed this as a limit: a read-only `Open` of a directory without a data file failed. It now gives an empty store, which shows the store that a writer makes there later.
+
+### Added
+
+- **A directory without a data file is an empty store to a reader** (`loadReadOnly`, `noDataFile` in `readonly.go`). `Open` with `Options.ReadOnly` succeeds there, `Get` returns `ErrNotFound`, `Keys` and `Scan` find nothing, and the writes are refused as in any reader. The reader makes no file.
+- **Each look then lists the directory** (`catchUp`). Once it holds a data file, the reader reads the store as a read-only `Open` would, and follows the writer from there like a reader that was opened later.
+- **The shell with `-read-only`** starts on such a directory, with a banner that says 0 keys. The usage text and `README.md` say so.
+
+### Decided
+
+- **A directory that does not exist is still an error**, and the reader does not make it. A reader writes nothing, and a path that was mistyped would otherwise read as an empty store for good.
+- **The directory is listed, not `000001.data` waited for.** A store that was merged can have any number as its lowest data file, and may be copied into the directory. A list costs more than one `Stat`, and is paid only while there is nothing to read.
+- **A store whose data files are all removed behind a reader is an empty store to it again**, where the reader failed with an error before. It follows from the rule above: the reader shows what is in the files. A merge cannot look like that, since it never touches the writer's newest file.
+- **Inside**, such a reader has a newest data file that is not open, because a store without a newest file is one from `New`.
+
+### Changed
+
+- `TestReadOnlyOpenNeedsAStore` is `TestReadOnlyOpenNeedsTheDirectory`, and `TestReadOnlyShellNeedsAStore` is `TestReadOnlyShellWithoutAStore` and `TestReadOnlyShellBadArguments`.
+- `TestReadOnlyFollowsAWriteByteByByte` and `TestReadOnlyNextToAWriterInAnotherProgram` each have one more reader, opened before there is a data file.
+- `DESIGN.md` (Reading next to a writer, Shell, Open), `FEATURES.md` (Stage 8) and `README.md` updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 210 tests, 4 more than in the entry below, in about 65 s. One more run without the race detector passes too, in about 40 s, with no test skipped.
+- The tests with a writer and a reader at work at the same time, the test with two programs and the new test of a reader before the store were run 20 more times, and 10 more times with the race detector. All passed.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- Four changes were each made to the finished code, one at a time, and the tests run; each failed at least one test and was taken out again: a directory without a data file an error as before; no look while there is no data file; a look for `000001.data` only; `Close` of a reader without a data file not told from one with.
+- By hand, two shells from `bin/` on an empty directory in `scratch/` that is gone: one with `-read-only` started first, which answered `key not found: a` and left the directory empty; then one that writes, started next to it. The first showed the second one's two puts and then its delete, with both still running, and both ended with status 0. On a directory that does not exist the read-only shell ended with status 1 and did not make it.
+- The fuzz tests were not run again beyond their saved inputs, and no benchmark was run.
+- `TMPDIR`, `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` pointed into the repository as before. `scratch/` is empty again, the build cache and the test directories under `bin/` are removed, and `bin/` holds the shell that was built last.
+
+### Left for later
+
+- **A reader that waits for a directory that is not there yet.** An item in `FEATURES.md`, Stage 8.
+- **The cost of a look while there is no store** was not measured.
+- The other limits of the entry below stand. Nothing is committed.
+
+## 2026-12-08: a store can be opened for reading only, next to a writer
+
+The second change of the round. Until now a second shell or program on a directory that was open was refused by the lock, whatever it wanted to do. `Open` with `Options.ReadOnly`, and the shell with `-read-only`, now give a store that only reads, takes no lock, and can be open while another program writes. It shows what the writer has written by the time of each read.
+
+### Added
+
+- **`Options.ReadOnly`** (`options.go`, `readonly.go`, `db.go`). `minikv.Open(dir, &minikv.Options{ReadOnly: true})` takes no lock and changes nothing in the directory: no `LOCK` file, no hint file, no repair of the newest data file, no tidying up. The directory must hold a data file. Any number of such stores can be open, next to one writer or none.
+- **`ErrReadOnly`** is what `Put`, `Delete`, `Write` and `Merge` fail with in such a store.
+- **Every `Get`, `Keys` and `Scan` begins with a look** at what the writer has done since the last one (`catchUp` in `readonly.go`). The reader keeps the newest data file open and reads what was appended to it, then tries to open the file with the next number; if that is there, it reads the rest of the one before, which is complete, and goes on.
+- **Only whole records and whole batches are shown.** A last record that is incomplete, and a batch without its end, at the end of the newest file are a write in progress: not shown, not an error, tried again at the next look. So a batch is all there or not at all to a reader too.
+- **After a merge by the writer the reader reads the whole store again** (`reload`, `loadReadOnly`). It sees a merge by one `Stat` of the data file that had the lowest number, made after it has opened the next file, and tells files apart by their size and time as well as by what the system says identifies them. A read of all the files that a merge changes in the meantime is made again, up to 40 times over about three seconds.
+- **A record that is not where the index has it** because a merge came between the look and the read makes the reader read the store again and look once more, up to 20 times (`lookup` in `readonly.go`). If the files are the ones it read, it is damage and the error that `Get` returns in any store.
+- **A file that ends in half a record when the next file is there** is an error of every read: the writer starts a file only when the one before is complete.
+- **Shell: `-read-only`** (`cmd/minikv/main.go`, `shell.go`), with a banner of its own. `put` and `delete` answer `error: minikv: the store is open for reading only`. It needs `-dir` and does not go with `-max-file-size`. The line that a second shell without it gets now names `-read-only`.
+
+### Decided
+
+- **A reader shows the store as it is at each read, not as it was when it was opened.** One that kept to the state it was opened on would be of little use in a shell that stays open, and its reads would start to fail at the writer's first merge, which replaces the files under it.
+- **No lock for readers, and no word from the writer.** The writer does not know of its readers and does nothing for them; the files say all there is. The price is the look before every read and the read of the whole store after every merge.
+- **The lowest data file tells of a merge.** A merge that changes anything replaces or removes every data file but the writer's newest, lowest number first, so one `Stat` is enough, and a look that finds nothing new is three system calls. An earlier version made about five, and a `Get` took about 9.5 µs.
+- **A reader has an index of its own**, the size of the writer's, also when both are in one program.
+- **One store is still for one goroutine**, a reader included. Each goroutine can open a reader of its own.
+- **Nothing changes on disk**, and a store that is not opened for reading only does what it did.
+
+### Measured
+
+By hand, with throwaway programs in `scratch/` that are gone: 100,000 keys of 16 bytes with values of 16 bytes in data files of 1 MiB, in the operating system's cache, CPU idle.
+
+| | |
+|---|---|
+| `Get` in the writer | 1.4 to 1.9 µs |
+| `Get` in a reader | 5.6 to 6.2 µs |
+| `Get` in a reader while the writer puts | 5.8 to 6.3 µs |
+| Read-only `Open` | 32 to 40 ms |
+
+The difference is the look. Its three system calls took 0.9, 1.3 and 1.7 µs each when timed alone. Reading the store again after a merge does the work of a read-only `Open` and was not timed on its own. No benchmark was added or run.
+
+### Changed
+
+- `replay` and `scanRecords` take the offset to start from, and read with a buffer no larger than what there is to read (`recover.go`).
+- `Open` sends a store with `ReadOnly` its own way after it has checked the options, before it makes the directory or takes the lock; `Close` of a reader closes its files and nothing else (`db.go`).
+- `runBatchesAgainstMap` can compare readers with the model after every write (`batch_test.go`).
+- `DESIGN.md` (new section Reading next to a writer; Shape, Lock file, Repository layout, Shell, Open), `FEATURES.md` (new Stage 8; its first paragraph; the item on concurrent readers in Stage 1) and `README.md` updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 206 tests, 25 more than after the batches, in about 65 s. One more run without the race detector passes too, in about 40 s, with no test skipped.
+- The tests with a writer and a reader at work at the same time, in two goroutines or in two programs, and the model test with a reader were run 20 more times, and 10 more times with the race detector together with the test at every step of a merge. All passed.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds. The first run for Windows failed: a test in a file for every system used a helper of the tests that need `flock`. That check has a test of its own there now (`TestReadOnlyOpenLeavesTheLockAlone`).
+- Sixteen changes were each made to the finished code, one at a time, and the tests run; each failed at least one test and was taken out again: no look at the lowest file; the rest of a file not read before the next; the file that was the newest not noted as complete; a file that is no longer the newest allowed to end in half a record; never going on to the next file; files compared by identity only; a file that got shorter not noticed; no check of the files after reading them all; no second look-up after a record was not found where it should be; the file header not waited for; `Get`, `Scan` and `Keys` without a look, one at a time; `Put`, `Merge` and `Write` allowed in a reader, one at a time. Three of them passed every test at first, and got tests: `TestReadOnlyWhenTheWriterStartsAFileBetweenTheLooks` now has a file below the one that is filled, `TestReadOnlyTellsAMergedFileFromTheOneThatWasThere` a second case, and `TestReadOnlyWhenAFileThatIsNoLongerTheNewestEndsInHalfARecord` is new.
+- By hand, two shells from `bin/` on a store in `scratch/` that is gone: one that writes, kept open, and one with `-read-only` started while it ran. The second showed the first one's puts from before it was started and its puts, a delete and an overwrite from after, with both still running; its `put` was refused; a third shell without `-read-only` was refused with the line that names `-read-only`; both ended with status 0.
+- The fuzz tests were not run again beyond their saved inputs, and no benchmark was run.
+- `TMPDIR` pointed into `scratch/`, and `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` into `bin/`, from the first command on. `scratch/` is empty again and never held more than a few megabytes, the build cache and the test directories under `bin/` are removed, and `bin/` holds the shell that was built last.
+
+### Left for later
+
+All are items in `FEATURES.md`, Stage 8.
+
+- **A damaged length at the end of the newest file** looks like a write in progress to a reader. It shows nothing that the writer writes behind it, and reports nothing, for as long as that file is the newest. `Open` for writing searches for a good record behind such a record.
+- **A look for every read.** There is no way to look less often, and none to ask for a look.
+- **`Keys` cannot report a look that failed**, and lists the keys of the last one that worked.
+- **A scan shows the values of one moment only while no merge moves a record during it.**
+- **A reader on a directory with no data file fails**; it does not wait for a writer.
+- **Other systems.** Only ext4 on Linux was run. On Windows a merge would probably fail while a reader has a file open. The tests that need `flock` or a second program are not built there.
+- **Not tested:** the 40 tries and the 20 tries to their end; a writer that is killed in the middle of a write with a reader open (the test kills it between two writes); two shells at once, other than by hand.
+- **Not tested, and relied on:** that a merge touches the data file with the lowest number before any other. `Merge` numbers its files from 000001 and puts them in place lowest first, and the tests at every step of a merge would fail a reader that this let down, but no test changes that order to see.
+- Nothing is committed.
+
+## 2026-12-08: batches, `Write` makes several puts and deletes as one
+
+The first change of the round after the speed round, which is about batches, checksums and several readers. A program can now hand the store a few puts and deletes together, and the store holds all of them afterwards or none: after a `Write` that returned an error, and after a crash in the middle of one, nothing of the batch is there.
+
+### Added
+
+- **`Batch` and `Write`** (`batch.go`). `var b minikv.Batch`, `b.Put(key, value)`, `b.Delete(key)`, then `db.Write(&b)`; `Len` and `Reset`. The puts and deletes are made in the order in which they were added. A batch keeps its own copies, belongs to no store, and is left as it is by `Write`.
+- **On disk a batch is its records one after the other**, each an ordinary record with its own checksum, written with one write call into one data file. Two new flags in the record header mark them: bit 1 on every record of a batch, bit 2 on the last (`record.go`). A batch of one is the record of a `Put` or a `Delete`; an empty batch writes nothing.
+- **`Open` cuts off a batch that is not whole** (`recover.go`, `datafile.go`). It holds the records of a batch back until it has read the last one. A batch at the end of the newest file whose last record is missing, incomplete or fails its checksum is cut off from its first record on. A batch without its end anywhere else, before a record that is not its own or at the end of an older file, makes `Open` fail and changes nothing.
+- **A write that fails part-way is taken out of the file again**, for `Put` and `Delete` as well as `Write` (`datafile.go`, `db.go`): the file is truncated to the length it had. If that fails too, the store takes no more writes until it is opened again, starts no new data file, and still reads; the next `Open` cuts the left-over bytes off. This was the open item of Stage 1. Without it a failed `Write` could leave the first records of its batch in the file, and the next write would follow them.
+- **Tests** (`batch_test.go`, 18 tests and an example).
+  - A log of single records and batches cut at every byte length: the store opens with exactly the writes that are complete, and the file ends where the cut batch started (`TestTornBatch`). Damage in the last record of the last batch cuts the whole batch off, and damage in an earlier record of it makes `Open` fail.
+  - The bytes of a batch against records written by hand; batches across files, with the hint files and without; a merge that keeps a part of a batch; a batch of 450 KB.
+  - Writes that are made to fail after every number of their bytes, through a function that only tests set (`FailAppends` in `export_test.go`): the file and the store are as they were. And writes whose bytes cannot be removed: the store stops, and the next `Open` cuts them off.
+  - A model test of batches against a map: in memory, across 112 data files with 109 reopens, and with merges.
+- **Each of these makes a test fail:** putting the records of a batch into the index as they are read; cutting the file at the bad record and not at the start of its batch; copying the batch flags in a merge; keeping them in a hint file; not removing a failed write; not stopping the store when it cannot be removed; taking a batch without its end before a plain record, or at the end of an older file; taking the end of a batch on a record that is not in one; and not counting a record of a batch as a good record in the search behind a bad one.
+
+### Decided
+
+- **Flags on the records, no record of its own for a batch.** A marker record in front of a batch or behind it would be a record that no key points at, and the hint files, the scan and the sizes that `Merge` adds up would each have to know it. The flags cost no bytes, and `Get` reads a record of a batch like any other.
+- **Two flags, not one that says "more follows".** With one, a batch without its end that is followed by an ordinary record reads as a whole batch. With two, `Open` sees it and fails.
+- **No new format version.** A store without batches has the files it had, byte for byte. An earlier build that opens a store with a batch fails at the first record of the batch with its error for unknown flags. Whether that is enough is an item in `FEATURES.md`.
+- **A batch stays in one data file**, and so can only be cut short at the end of the newest file. One that is larger than `MaxFileSize` has a file of its own, as a large record has.
+- **Hint files do not change.** An entry does not say whether its record is one of a batch: a data file with a hint file takes no more records, and every batch in it is whole.
+- **`Merge` writes plain records.** It may keep some records of a batch and not others, so a copy loses its batch flags and gets a new checksum.
+- **`Put` and `Delete` on a closed store** now fail with the message that `Get` and `Merge` have, `the store is closed`, which wraps `os.ErrClosed` as the error did before.
+- **No shell command, and no sync.** The shell waits, as for `Merge` and `Scan`. A batch is handed to the operating system as a record is, and there are no sync modes yet.
+
+### Measured
+
+By hand, with a throwaway program in `scratch/` that is gone: 200,000 keys of 16 bytes with values of 16 bytes into one data file, five runs of each, 97% or more of the CPU idle.
+
+| Written by | For each record |
+|---|---|
+| `Put` | 1.1 to 1.7 µs |
+| `Write`, batches of 2 | 0.85 to 1.1 µs |
+| `Write`, batches of 10 | 0.57 to 0.83 µs |
+| `Write`, batches of 100 | 0.40 to 0.61 µs |
+| `Write`, batches of 1,000 | 0.34 to 0.61 µs |
+
+What a batch saves is a write call for each record. Not profiled.
+
+### Changed
+
+- `scanRecords` returns where the records it reported end as well as where the good records end, and the scan for a hint file and for an older data file share the check of the two (`recover.go`, `datafile.go`, `hint.go`).
+- The parser that the tests read data files with knows the batch flags, and fails on a file with a batch that has no end (`readRecords` in `datafile_test.go`). `wantRecords` compares them too.
+- Tests that used flag `02` as a flag that the store does not know use `08`, and the end of a batch without the batch flag, `04`, is refused next to it (`recover_test.go`, `get_test.go`, `hintfile_test.go`). `FuzzOpen` has whole and cut batches among its saved inputs.
+- `DESIGN.md` (new section Batches; Record, Index and reads, Hint files, Merge, Durability, Recovery, Repository layout, Testing, Open), `FEATURES.md` (new Stage 7; the two items on a failed write ticked in Stage 1; its first paragraph) and `README.md` updated to match.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 181 tests, 19 more than at the end of the speed round, in about 60 s. One more run without the race detector passes too, in about 35 s where it took about 28 s before, with no test skipped.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- `FuzzOpen` ran for 45 s, 100,000 files, and `FuzzOpenHint` for 20 s, 4,000 hint files, with `-fuzzminimizetime 1s`. Neither found anything.
+- The ten changes listed under Added were each made to the code, one at a time, and the tests run: every one failed at least one test, and each was taken out again.
+- No benchmark was run. The numbers under Measured are from a program that timed itself.
+- `TMPDIR` pointed into `scratch/`, and `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` into `bin/`, from the first command on. `scratch/` is empty again and never held more than 10 MB, the build cache and the test directories under `bin/` are removed, and `bin/` holds the shell that was built last.
+
+### Left for later
+
+All are items in `FEATURES.md`, Stage 7.
+
+- **A power loss that keeps a later part of a write and not an earlier one.** `Open` takes a write that was cut short to be a start of what was written. If a later record of a batch is whole on disk and an earlier one is not, `Open` fails with its corruption error where it should cut the batch off. Nothing is lost, and cutting the file by hand at the offset in the error repairs it. Not seen, and nothing here can make it happen.
+- **No process is killed while it writes batches.** The tests cut the file instead.
+- **A sync for a batch**, with the sync modes.
+- **A limit on the size of a batch**, reads from a batch before it is written, and shell commands.
+- **`Write` alongside readers.** The store is still not safe for concurrent use.
+- Nothing is committed.
+
 ## 2026-12-08: end of the speed round
 
 A round about speed after the bug round, because the store felt slow with many keys. Puts, gets, the start of the shell and a merge were measured on stores of 100,000 to 200,000 small keys, and two things were changed, in the two entries below this one. This entry closes the round; it adds no code.

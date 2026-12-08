@@ -589,7 +589,9 @@ func TestOpenRejectsRecordsItDoesNotUnderstand(t *testing.T) {
 		bad  []byte
 		want string // must appear in the error
 	}{
-		{"unknown flag", rawRecord(0x02, "k2", "v2"), "flags 02"},
+		{"unknown flag", rawRecord(0x08, "k2", "v2"), "flags 08"},
+		{"end of a batch on a record that is not in one", rawRecord(0x04, "k2", "v2"), "flags 04"},
+		{"end of a batch on a tombstone that is not in one", rawRecord(0x05, "k2", ""), "flags 05"},
 		{"unknown flag on a tombstone", rawRecord(0x81, "k", ""), "flags 81"},
 		{"tombstone with a value", rawRecord(0x01, "k", "value"), "tombstone with a value"},
 	}
@@ -632,7 +634,11 @@ func FuzzOpen(f *testing.F) {
 	f.Add(valid)
 	f.Add(valid[:len(valid)-3])
 	f.Add(append(slices.Clone(valid), 0xff, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff))
+	f.Add(slices.Concat(fileHeader, rawRecord(0x08, "k", "v")))
 	f.Add(slices.Concat(fileHeader, rawRecord(0x02, "k", "v")))
+	f.Add(slices.Concat(fileHeader, rawRecord(0x00, "a", "1"), rawRecord(0x02, "a", "2"), rawRecord(0x03, "b", ""), rawRecord(0x06, "c", "3")))
+	f.Add(slices.Concat(fileHeader, rawRecord(0x02, "a", "2"), rawRecord(0x06, "c", "3"), rawRecord(0x02, "a", "4"), rawRecord(0x00, "b", "5")))
+	f.Add(slices.Concat(fileHeader, rawRecord(0x02, "a", "2"), rawRecord(0x02, "c", "3"), rawRecord(0x06, "a", "4")[:10]))
 	f.Add(slices.Concat(fileHeader, rawRecord(0x01, "k", "v"), rawRecord(0x00, "k", "v")))
 	f.Add(slices.Concat(fileHeader, make([]byte, 40)))
 	f.Add(slices.Concat(fileHeader, rawRecord(0x00, "a", "1")[:12], []byte{0xff}, []byte("a1"), rawRecord(0x00, "b", "2")))

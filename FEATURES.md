@@ -1,8 +1,8 @@
 # minikv features
 
-Everything planned, in the order it gets built. As of 2026-12-08 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. `Scan` goes through the keys from a start key up to an end key in byte order, with their values. `Merge` rewrites the data files that are full so that they hold only the current value of each key; it runs when the program calls it, and does nothing when those files hold no other record. A program that dies in the middle of it, or a power loss, leaves a directory that opens as the same store; both are tested step by step, the power loss by leaving out changes that were not synced yet. `Open` removes the temporary files that such a merge leaves behind. A store can be open only once at a time: `Open` locks the directory, and a second program or shell that opens it is refused. A record whose length is damaged is no longer cut off as a torn write while a good record follows it. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
+Everything planned, in the order it gets built. As of 2026-12-08 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. `Scan` goes through the keys from a start key up to an end key in byte order, with their values. `Merge` rewrites the data files that are full so that they hold only the current value of each key; it runs when the program calls it, and does nothing when those files hold no other record. A program that dies in the middle of it, or a power loss, leaves a directory that opens as the same store; both are tested step by step, the power loss by leaving out changes that were not synced yet. `Open` removes the temporary files that such a merge leaves behind. A store can be open only once at a time: `Open` locks the directory, and a second program or shell that opens it is refused. A record whose length is damaged is no longer cut off as a torn write while a good record follows it. `Write` makes the puts and deletes of a batch as one: its records go to one data file in a single write, marked as a batch, and `Open` cuts off a batch at the end of the newest file that is not whole. A `Put`, `Delete` or `Write` whose write fails takes what it wrote out of the file again. A store can also be opened for reading only, without the lock, next to a program that writes it: such a store shows what the writer has written by the time of each read, a batch whole or not at all, and reads the files again after a merge. A directory that holds no store yet is an empty one to such a store, until a writer makes one there. `Verify` reads every record of every data file and reports the parts that are not good records, with the keys whose values are in them, which `Open` no longer finds in a data file that has a hint file. The shell uses a store in a directory when started with `-dir`, and one that is open for reading only with `-read-only`; besides `put`, `get`, `delete` and `keys` it has `batch`, with `write` and `cancel`, and `verify`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
 
-Stages 1 to 3 are v1. Stages 4 to 6 come after it.
+Stages 1 to 3 are v1. Stages 4 to 9 come after it.
 
 ## Stage 0: design
 
@@ -30,7 +30,7 @@ Still to settle before the store goes on disk:
 - [x] Default maximum file size: 64 MiB
 - [ ] Whether an empty key is allowed (the in-memory store accepts one)
 - [x] How `Open` takes its options: `Open(dir, *Options)`, where `nil` and zero fields mean the defaults
-- [ ] The rest of the library API: the other error values, and what a store does after `Close` (as built: `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed` and `Keys` still lists the keys; a record that `Get` finds damaged is a plain error message, not an error value; `Merge` and `Scan` on a closed store fail in the same way, and `Merge` does nothing in a store from `New`; `ErrLocked` is the error value of an `Open` that is refused; a second `Close` returns the error of closing a file that is closed)
+- [ ] The rest of the library API: the other error values, and what a store does after `Close` (as built: `Put`, `Get` and `Delete` fail with an error that wraps `os.ErrClosed` and `Keys` still lists the keys; a record that `Get` finds damaged is a plain error message, not an error value; `Merge` and `Scan` on a closed store fail in the same way, and `Merge` does nothing in a store from `New`; `ErrLocked` is the error value of an `Open` that is refused; a second `Close` returns the error of closing a file that is closed; since 2026-12-08 `Write` and `Verify` fail on a closed store in the same way, `ErrReadOnly` is the error value of a write to a store that is open for reading only, and what `Verify` finds is in its result and not an error)
 - [ ] Whether the in-memory `New()` stays once `Open` exists (it does for now, with its own map of values, so `Put`, `Get`, `Delete`, `Keys` and `Scan` each have two paths)
 - [ ] `DESIGN.md` brought up to date where it still describes the plan and not what was built: its first line ("before any code"), compaction and hint files under "Not in v1", the crash in the middle of a merge under Open, which the Merge section settles, and the last line of Shell, which has the shell rely on a sync interval that is not built (`lock.go` in the repository layout exists now)
 
@@ -53,7 +53,7 @@ Still to build, on disk:
 - [x] `Open` rejects a wrong magic number or unknown version with a clear error
 - [x] Record encoding and decoding with a checksum and a tombstone flag
 - [x] `Put` appends a record and hands it to the OS before returning
-- [ ] A `Put` or `Delete` whose write fails part-way removes the partial record or stops the store, so later records never follow a damaged one (today it only returns the error)
+- [x] A `Put` or `Delete` whose write fails part-way removes the partial record or stops the store, so later records never follow a damaged one (it truncates the file to the length it had; if that fails as well, the store takes no more writes until it is opened again, and starts no new data file; the same for `Write`, see Stage 7)
 - [x] `Get` reads the value with one `ReadAt`, and checks the record against its checksum
 - [x] `Delete` appends a tombstone, also for a key that is not in the store
 - [ ] Design: whether `Delete` skips the tombstone for a key that is not in the store, now that `Open` reads the file back (kept for the time being)
@@ -73,10 +73,10 @@ Still to build, on disk:
 - [ ] The directory lock tried on a network filesystem (only a local filesystem on Linux was run)
 - [ ] Design: what an open store does when its `LOCK` file is removed (nothing: the next `Open` makes a new file and gets its lock, so two programs have the store)
 - [ ] Design: the limit of the search for a good record, 4 GiB of checksummed bytes. It was picked for a second or two and not tuned, and only measured with 30 MiB behind the bad record, where `Open` takes up to 3.4 s when those bytes are mostly zeros
-- [ ] Safe for concurrent readers with one writer (`Get` now opens and closes handles of older files, which needs a lock of its own; `Keys` and `Scan` now bring the sorted keys of the index up to date, so they change the store as well, and `Scan` opens handles as `Get` does)
-- [ ] Design: a way to check every record of the store on request. `Open` no longer reads older data files that have a hint file, so a record damaged in place is only found when `Get` reads it, and one that was overwritten or deleted later not at all
+- [ ] Safe for concurrent readers with one writer, in one program (a store can now be read next to a writer through a second store that is open for reading only, see Stage 8, but one store is still for one goroutine; `Get` now opens and closes handles of older files, which needs a lock of its own; `Keys` and `Scan` now bring the sorted keys of the index up to date, so they change the store as well, and `Scan` opens handles as `Get` does)
+- [x] Design: a way to check every record of the store on request. `Open` no longer reads older data files that have a hint file, so a record damaged in place is only found when `Get` reads it, and one that was overwritten or deleted later not at all (`Verify`, see Stage 9)
 - [ ] Design: whether values that are read often should be kept in memory. `Get` from the file takes 1.6 to 4.5 µs with the file in the operating system's cache, two to two and a half times what the copy from memory took
-- [ ] File access behind a small internal interface, for fault injection in tests (`Merge` has a function that it calls between its steps and after its syncs, which only tests set; the interface would replace it, and let a test see the `fsync` calls and make one fail)
+- [ ] File access behind a small internal interface, for fault injection in tests (`Merge` has a function that it calls between its steps and after its syncs, which only tests set, and every append to a data file has one that can make it fail; the interface would replace both, and let a test see the `fsync` calls and make one fail)
 
 Tests:
 
@@ -94,14 +94,17 @@ Tests:
 - [ ] Kill test: SIGKILL a writing child process, then check every acknowledged key (it should also kill during a rollover and during an `Open` that writes hint files, which no test does; nor during a merge, where the directory is copied between the steps instead, see Stage 4; the test of the lock kills a child that has put one key and finds the key)
 - [x] Format tests: hand-written expected bytes for a record and the file header
 - [x] Fuzzed decoder that never panics (`FuzzOpen` opens files with arbitrary content; run it with `-fuzzminimizetime 1s`, or it spends its time minimizing)
-- [ ] Injected write error leaves the store consistent
-- [ ] Concurrent readers and a writer under `-race`
+- [x] Injected write error leaves the store consistent: a `Put`, a `Delete` and a `Write` that fail after every number of bytes leave the file and the store as they were; one whose bytes cannot be removed stops the store, which still reads, and the next `Open` cuts them off (the error is injected by a function that only tests set, not by a full disk; an error from a sync, a rollover or a hint file is not injected)
+- [ ] Concurrent readers and a writer under `-race` (on one store, which is not safe for it. A writer and a store that is open for reading only, in two goroutines, are run under `-race`: see the tests of Stages 8 and 9)
 
 ## Stage 2: shell (v1)
 
 - [x] `minikv -dir <path>` opens the store and starts the shell, and what was put is there on the next start (without `-dir` the store is in memory and the banner says nothing is saved)
 - [x] Commands `put <key> <value>`, `get <key>` and `delete <key>`
 - [x] Command `keys` prints every key, one per line
+- [x] Commands `batch`, `write` and `cancel` make several puts and deletes as one (Stage 7)
+- [x] Command `verify` reads every record and lists the bad parts (Stage 9)
+- [x] Option `-read-only` starts a shell that only reads, next to one that writes (Stage 8)
 - [ ] Command `exit` leaves the shell (today it gives the unknown-command message, and Ctrl-D is the way out)
 - [ ] Command `help` lists the commands
 - [x] For `put`, the value is the rest of the line
@@ -115,8 +118,9 @@ Tests:
 - [x] `-max-file-size <bytes>` sets the size at which the next data file is started
 - [ ] Ctrl-D and Ctrl-C close the store cleanly (Ctrl-D and the end of piped input do; Ctrl-C ends the process without `Close`, which loses no data but skips the final sync; a line entered in the same instant as Ctrl-C is thrown away by the terminal before the shell reads it, and gets no `OK`)
 - [x] Clear messages for an unknown command, missing arguments and a missing key
-- [x] A second shell on a directory that is open does not start: one line that says the store is already open, and exit status 1
+- [x] A second shell on a directory that is open does not start: one line that says the store is already open, and since Stage 8 that `-read-only` reads it, and exit status 1
 - [ ] Design: whether the shell needs a way to type a key that contains spaces, or a value that is empty or starts or ends with a space (none of these can be typed today)
+- [ ] Design: the exit status of a shell whose `verify` found damage, or whose input ended with a batch open, which is then not written. Both are 0 today, as after any command that was answered, so a script has to read the output to know
 
 Tests:
 
@@ -125,7 +129,7 @@ Tests:
 - [x] Runs with `-max-file-size`: the store spreads over several files and later runs read them all
 - [x] A run on a directory that is open is refused and leaves the store that has it undisturbed
 - [x] The keys are counted once in a run that shows the banner and not at all in one that does not
-- [ ] Automated test of the banner and prompt on a real terminal (checked by hand so far)
+- [ ] Automated test of the banner and prompt on a real terminal (checked by hand so far; the prompt `batch> ` and the banner with `batch` and `verify` in it were not looked at on a terminal, only in tests that set the flag that a terminal sets)
 
 ## Stage 3: multiple files and durability (v1)
 
@@ -153,6 +157,7 @@ Tests:
 - [ ] The sync before rollover is checked by a test (needs the file interface for counting sync calls)
 - [ ] Sync calls counted for each sync mode
 - [ ] Benchmarks for put, get and startup time (startup is in: `BenchmarkOpen` reads the files from the operating system's cache, `BenchmarkOpenCold` from the disk; `BenchmarkGet` reads random keys with the files in the cache; put is not. `Put` was timed by hand on 2026-12-08, 570,000 to 730,000 a second with 200,000 keys, and so was the start of the shell, which no benchmark covers either: `BenchmarkOpen` opens a store with hint files, and the shell's store had all its keys in the newest data file)
+- [ ] Timing programs that are written by hand work out what they will write before they run: on 2026-12-08 one with 500,000 keys of 16 bytes put about 43 MB into `scratch/` for a few seconds, 25 MB of records and 18 MB of hint files, over the limit of 40 MB
 - [ ] Benchmarks cap the data they write, since an unsynced write benchmark fills over 100 MB in a second (the startup benchmarks hold about 24 MiB of records at a time, about 30 MB with the hint files; `BenchmarkMerge` holds the old and the new files at once, about 60 MB at the most, which is more than `scratch/` may hold: on 2026-12-08 the merge benchmarks were run with a third of the records for that reason)
 - [ ] `Get` measured with the data files out of the operating system's cache (no benchmark. By hand on 2026-12-08, on 200,000 keys in 9 MB: the first 100 gets take 30 to 40 ms and the first 10,000 about 0.4 s, and by then the files are back in the cache. Not on a store that is larger than memory, where every get would stay that slow)
 - [ ] Startup and rollover measured with data files of the default 64 MiB (the benchmark store has 4 MiB files, because `scratch/` may hold 40 MB; the same goes for `Merge`)
@@ -179,7 +184,7 @@ Reclaims the space used by overwritten and deleted records.
 - [x] A merge that would drop nothing is skipped: when every record in the older files is current, which `Merge` sees from the index and the sizes of the files without reading them, it does nothing
 - [ ] Design: skip a merge that would drop little. One record that is out of date still makes `Merge` copy every current record of the older files
 - [ ] Design: whether a merge with nothing to drop should still re-pack files that were written with another `MaxFileSize`, and close the gap in the file numbers (it leaves both as they are)
-- [ ] Design: what to do about a current record that is damaged. `Merge` fails on it every time, until the key is put again or deleted
+- [ ] Design: what to do about a current record that is damaged. `Merge` fails on it every time, until the key is put again or deleted (`Verify` now says which keys those are, see Stage 9; nothing repairs them)
 - [ ] Design: the memory a merge takes. It holds a list of every key in the older files with its location, 40 bytes for each key, until it is done
 - [ ] Design: read the records that are kept faster than one `ReadAt` each. With 128-byte values a merge of 24 MiB takes about 0.3 s, three times what it takes with 4,096-byte values. Profiled on 2026-12-08 with 16-byte values: about 43% of a merge is those reads, and about 30% is listing the kept records and sorting them by file and offset
 - [ ] Design: fewer syncs of the directory in a merge, if they matter: 2, plus up to 2 for each merged file and 1 for each old file that is left over. Each one is there because a later step relies on an earlier one
@@ -226,7 +231,8 @@ Faster startup. No change to the data file format.
 - [x] An `Open` that fails leaves no new hint file and no part of one
 - [x] `Open` removes a `.hint.tmp` file left by a crash, and a `.data.tmp` file left by a merge
 - [ ] Design: build the index faster. With hint files and small values nearly all of `Open` is filling the map, and almost half of `Open` is the map growing; the entry counts in the hint files could size it at the start, but they include overwritten and deleted records. Measured again on 2026-12-08 on 200,000 keys in one data file with no hint file: about 70 ms of the 100 ms of `Open` is filling the map, more than half of that the map growing, and the garbage collector runs six times in a start. Filling a map of that size by itself took about 88 ms when it grew and about 37 ms when it was made with room for the keys; not tried in minikv. The same growing is probably why one `Put` of a new key in a thousand takes over 120 µs where the median is about 1 µs; not confirmed
-- [ ] Design: whether a hint file should say more about its data file than its size. A hint file that is whole but belongs to another data file of the same size is trusted: it can hide keys or list keys that are not there, though `Get` then fails rather than return another key's value
+- [ ] Design: whether a hint file should say more about its data file than its size. A hint file that is whole but belongs to another data file of the same size is trusted: it can hide keys or list keys that are not there, though `Get` then fails rather than return another key's value (`Verify` reports the keys that such a hint file lists at places where their records are not, see Stage 9; keys that it hides are not found)
+- [ ] Design: a data file that is removed while the store is closed is not noticed. `Open` goes by the data files that are there and ignores a hint file without its data file, which stays in the directory. The store opens without the keys of that file, and a key whose delete was in it is back with the value it had before. `Verify` then finds nothing wrong, in the writer or in a reader. Found by hand on 2026-12-08 with a store of three files: with `000002.data` moved away, two keys were gone and a deleted one was back. A hint file without its data file is never left by a merge or a crash, so it could be what `Open` or `Verify` goes by
 - [ ] Design: read a large hint file in pieces. It is read whole into memory, which for a 64 MiB data file of small records is tens of megabytes for a moment
 - [ ] Design: whether `Open` needs to sync the hint files it writes, since a hint that did not reach the disk is caught by its checksum and written again
 
@@ -275,3 +281,125 @@ Tests:
 - [ ] Scan running alongside writes under `-race` (not possible yet: the store is not safe for concurrent use; writes from inside `visit` are tested)
 - [ ] `Scan` measured with the data files out of the operating system's cache, and on a store whose keys were not put in key order, where the reads jump between the files
 - [ ] Benchmark of put and get before and after the index change (taken on the index alone: filling it, overwriting a key, listing the keys, and a new key followed by a listing, see `CHANGELOG.md` under 2026-12-08; `Get` does not touch the new code; there is still no benchmark of `Put` on a store)
+
+## Stage 7: batches (after v1)
+
+Several puts and deletes written as one: all of them are in the store afterwards, or none. No new format version; two more flags in the record header.
+
+- [x] Design: what a batch is on disk: its records one after the other, each an ordinary record with its own checksum, bit 1 of the flags on every one and bit 2 on the last; no record of its own for the start or the end
+- [x] `Batch` with `Put`, `Delete`, `Len` and `Reset`; it keeps its own copies and belongs to no store
+- [x] `Write` makes the puts and deletes of a batch in the order in which they were added, with a single write call, and changes the index only when that has succeeded
+- [x] An empty batch writes nothing; a batch of one is the record of a `Put` or a `Delete`
+- [x] A batch is never spread over two data files: it starts the next file if it does not fit, and has a file of its own if it is larger than the limit
+- [x] `Open` cuts off a batch at the end of the newest file whose last record is missing, incomplete or fails its checksum, from its first record on, and puts none of its records in the index
+- [x] `Open` fails on a batch without its end that has a record behind it that is not its own, and on one at the end of an older file
+- [x] The end of a batch on a record that is not in one is refused like an unknown flag, by `Open` and by `Get`
+- [x] Hint files say nothing about batches, and `Merge` copies a record of a batch without its batch flags
+- [x] A `Write` that fails part-way takes what it wrote out of the file again, or stops the store (as `Put` and `Delete` do now, see Stage 1)
+- [x] `Write` in a store from `New`, and on a closed store (an error that wraps `os.ErrClosed`)
+- [ ] `Write` syncs the batch, or not, by the sync mode (there are no sync modes yet: a batch that `Write` returned for can be lost in a power loss, whole)
+- [ ] Design: a power loss that keeps a later part of a write and not an earlier one. `Open` then finds a good record behind a bad one and fails, where it should cut the batch off; cutting the file by hand at the offset in the error repairs it. A number for each batch in its records would tell the two apart, which is a format change
+- [ ] Design: a limit on the size of a batch. It is in memory whole and goes to the file in one write call
+- [ ] Design: whether a batch can be read before it is written, and whether a `Get` should see it
+- [ ] Design: whether an older build should be kept from a store with batches by a new format version (it fails at the first record of a batch, with its error for unknown flags; a store without batches is unchanged)
+- [x] Shell commands for a batch: `batch` starts one, `put` and `delete` are kept in it, `write` makes them as one and `cancel` drops them; one that is open at the end of the input is not written; the prompt is `batch> `
+- [ ] Shell: `get` and `keys` in a batch show the store without it (the library has no reads from a batch)
+- [ ] `Write` alongside readers (the store is not safe for concurrent use)
+
+Tests:
+
+- [x] Batches on both kinds of store: puts and deletes together, the last of a key counts, an empty batch, copies, a batch written twice, added to and reset (`batch_test.go`)
+- [x] The bytes of a batch in the data file against records written by hand (`TestBatchRecordLayout`)
+- [x] Torn-batch test: a log of single records and batches cut at every byte length; the store holds exactly the writes that are complete, the file ends where the cut batch started, and the next batch goes there (`TestTornBatch`)
+- [x] Damage in the last record of the last batch cuts the batch off; damage in an earlier record of it makes `Open` fail and leaves the file alone (`TestDamageInTheLastBatch`)
+- [x] A batch without its end before a record or at the end of an older file makes `Open` fail and changes nothing (`TestOpenFailsOnABatchWithoutItsEndThatIsNotAtTheEnd`)
+- [x] Batches across files: one that does not fit, one larger than the limit, the hint files, and a start from the hint files and from the data files alone (`TestBatchStaysInOneFile`)
+- [x] A merge that keeps a part of a batch writes plain records, and the merged files open without their hint files (`TestMergeMakesTheRecordsOfABatchPlain`)
+- [x] Model test of batches against a map, in memory, across more than 100 files with over 100 reopens, a tenth of them without the hint files, and with merges; the files must hold the records of every write in order, marked as the batches they were written in (`TestBatchesAgainstMap`, `...AcrossFiles`, `...WithMerges`)
+- [x] `FuzzOpen` has batches among its saved inputs, and the parser that it checks the file with knows them
+- [x] Shell sessions with batches: nothing in the store before `write` and all of it after, `cancel`, the order, empty batches, wrong lines, the end of the input, the prompt (`cmd/minikv/batch_test.go`)
+- [x] A batch of the shell is one batch in the data file, by its bytes, and a reader next to the shell sees it at once or not at all; a `write` that fails keeps the batch; `batch` is refused in a read-only shell; a batch is there on the next start
+- [ ] Kill test: SIGKILL a child that writes batches, then check that every batch is there whole or not at all (no process is killed; the torn-batch test cuts the file instead)
+- [ ] A batch larger than the 64 KB that `Open` reads at a time, cut at every length (the batches of the cut log are small; a batch with three records of 150 KB is cut at four lengths, `TestLargeBatch`)
+- [ ] Benchmark of `Write` (timed by hand on 2026-12-08, see `CHANGELOG.md`; there is none of `Put` either)
+
+## Stage 8: reading next to a writer (after v1)
+
+A store that is opened for reading only, without the lock, while another program has it open for writing.
+
+- [x] `Options.ReadOnly`: `Open` takes no lock and changes nothing in the directory, which must be there; any number of such stores next to one writer or none
+- [x] `Put`, `Delete`, `Write` and `Merge` fail with `ErrReadOnly`
+- [x] Every `Get`, `Keys` and `Scan` first reads what the writer has appended since the last one, and goes on to the data files that the writer has started
+- [x] A record or a batch at the end of the newest file that is not whole is not shown and not an error: a batch is shown whole or not at all
+- [x] After a merge by the writer the reader reads the store again: it sees the merge by the data file with the lowest number, which it looks at after it has opened the next file, and tells files apart by their size and time as well as by what the system says identifies them
+- [x] A record that is not where the index has it, because a merge came between the look and the read, makes the reader read the store again and look once more; if the files are the ones it read, it is damage and an error
+- [x] A read of all the files that a merge changes in the meantime is made again, up to 40 times
+- [x] Shell: `-read-only`, with a banner of its own; `put` and `delete` are refused
+- [ ] Design: a look for every read costs three system calls, 4 µs of a `Get` of about 6 µs. No way to look less often, and none to ask for a look
+- [ ] Design: a last record with a damaged length in the newest file stops a reader there without an error, for as long as that file is the newest (`Open` for writing searches for a good record behind it; a reader takes it for a write in progress)
+- [ ] Design: `Keys` cannot report a look that failed, and lists the keys of the last one that worked
+- [ ] Design: a scan in a reader shows the values of one moment only while no merge moves a record during it
+- [ ] Design: the memory of a reader, an index of its own, and the time of reading the store again after every merge (32 to 40 ms for 100,000 keys)
+- [x] A directory without a data file is an empty store to a reader, which shows the store that a writer makes there later, whatever the number of its first data file; a directory that does not exist is an error
+- [ ] A reader that waits for a directory that is not there yet (it fails, and does not make it; kept that way on 2026-12-08: a path that was mistyped would otherwise read as an empty store for good)
+- [ ] Design: a reader takes an older data file whose size or time of last change is not what it was for a merge, and reads the store again. A program that writes into such a file in place does that to it: harmless, and it made a test depend on how fast it ran until the test kept the times as they were
+- [ ] Design: a reader that has to read the store again while the newest data file has damage in its middle fails, as a read-only `Open` of that store does. Its `Get` then returns that error; its `Verify` returns the damage it found
+- [ ] The order in which a merge changes the files is relied on and not tested by itself: a reader sees a merge by the data file with the lowest number, which a merge replaces or removes before any other. The tests at every step of a merge would fail a reader that this let down, but none changes the order to see
+- [ ] A reader on a system other than Linux, and on a network filesystem (not run; on Windows a merge would probably fail while a reader has a file open)
+- [ ] One store for several goroutines (each needs a reader of its own)
+
+Tests:
+
+- [x] A reader next to a writer that holds the lock: it reads, refuses to write, and changes nothing in the directory, also where `Open` would repair or tidy up (`readonly_test.go`)
+- [x] A reader sees puts, deletes, batches, new data files and a new session of the writer, without reading the store again
+- [x] A reader that is opened before there is a store: it is empty and leaves the directory as it is, then shows what a writer puts there and follows it, in the same program, with the writer in another program, and with the first data file growing one byte at a time; a store whose first file is not `000001.data`; a store that is taken away behind a reader (`TestReadOnlyOpenBeforeThereIsAStore` and the tests after it)
+- [x] A data file that grows one byte at a time: after every byte a reader that was open and one that is opened then hold exactly the writes that are complete (`TestReadOnlyFollowsAWriteByteByByte`)
+- [x] The first records of a batch that the writer could not write whole are not shown
+- [x] Readers across merges, at every step of merges of random stores, and in the model test of batches with merges and reopens, where a reader is compared after every write
+- [x] A merge while a reader reads all the files, after each of them; a merge between the look and the read; a merge when the reader is about to open the next file; a file that the writer starts when the reader has read the one before it (through functions that only tests set)
+- [x] A merged file on the place on the disk of the file that the reader saw is told from it, also when that file was the newest and still growing when the reader first read it (skipped on a filesystem that does not reuse the place; ext4 does)
+- [x] A file that ends in half a record when the next file appears is an error of every read, not passed over (`TestReadOnlyWhenAFileThatIsNoLongerTheNewestEndsInHalfARecord`)
+- [x] Readers take no lock and are not kept out by it; a second writer still is (`TestReadOnlyOpenLeavesTheLockAlone`, on systems with `flock`)
+- [x] A damaged record, and a newest file that was cut by hand, in a reader
+- [x] A writer in one goroutine and a reader in another: scans never show a part of a batch or an older state than the last write that had returned; gets never fail or go back in time while the writer puts, deletes and merges (run 32 times on the finished code, 11 of them with the race detector)
+- [x] Shell runs with `-read-only`: next to an open store, later writes, the banner, no directory, a directory without a store and the store that is made there later, bad arguments
+- [x] A reader next to a writer in another program that holds the lock, starts new data files and merges: the same after each round of the writer; every scan the store of one moment while it writes without merges; gets that never fail or go back while it writes and merges; and after the writer is killed between two writes (`TestReadOnlyNextToAWriterInAnotherProgram` in `readonly_process_test.go`, on systems with `flock`)
+- [ ] Two shells at once, one writing and one with `-read-only`, by a test (by hand on 2026-12-08)
+- [ ] The 40 tries of a reader that cannot read the files unchanged, and the 20 of a `Get` (not run to their end)
+- [ ] A reader while a writer is killed in the middle of a write
+- [ ] Benchmark of `Get` in a reader (timed by hand on 2026-12-08)
+
+## Stage 9: checking the store (after v1)
+
+A way to read every record of the store and find the ones that are bad, which `Open` no longer does for a data file with a hint file.
+
+- [x] `Verify` reads every record of every data file and returns the number of files and of good records, and each part that is not a good record: file, offset, size, what is wrong, and the keys whose values are in it
+- [x] Records that the store no longer reads are checked too, and reported without keys
+- [x] A damaged record ends where its lengths say if the index, the end of the file or a good record behind it vouch for them; otherwise the part runs to the next good record or the next record that the index has
+- [x] A key whose record is good but not where the store has it is reported, with the place where the store looks
+- [x] A data file with a damaged header or one that is gone while the store is open is one part with all its keys
+- [x] What a failed write left at the end of the newest file is not read
+- [x] In a reader: after a look at the writer; read again when a merge moved the files; the damage stands when the store cannot be read again
+- [x] Shell: `verify`, two lines for each bad part and a line that sums up; also with `-read-only` and in a batch
+- [ ] The hint files are not checked
+- [ ] A data file that is gone and held no value that the store reads is not missed, nor one that was removed while the store was closed (`Open` ignores a hint file without its data file)
+- [ ] Batches are not checked as batches: one without its end is good records to `Verify`
+- [ ] Design: two damaged records that follow each other and that the store no longer reads are reported as one part, with what is wrong with the first, because nothing says where the first ends
+- [ ] Design: in a reader, a last record of the newest file that is damaged is a write in progress and not reported; the `Verify` of the writer reports it (see the damaged length in Stage 8)
+- [ ] Design: `Verify` has no way to say how far it is, and reads the whole store before it returns: 0.2 s for 550,000 small records in the cache, not timed with the files on the disk
+- [ ] Repair: taking a bad part out, or reading what is left of it
+- [ ] A way to stop early, or to verify one file
+
+Tests:
+
+- [x] A whole store: in memory, new, in three files with a batch, opened from the hint files and without them, in a reader, closed; nothing in the directory changes (`verify_test.go`)
+- [x] Every byte of every record flipped, one at a time, with the store open: exactly that record is reported, with its key if the store reads it, and `Get` fails for exactly those keys, in the writer and in a reader (`TestVerifyFindsEveryFlippedByte`, 232 bytes)
+- [x] Damage in several places, in records that follow each other, in a length, at the end of a file that was cut, in a file header, in a file that is gone
+- [x] Records with a good checksum that are no records: unknown flags, a delete with a value
+- [x] A value that holds the bytes of a good record, in a damaged record
+- [x] Records that are not where the store has them: a file whose records changed places behind a good hint file, and a delete where the store has a put
+- [x] A failed write that stays in the file is not reported, by the writer or a reader
+- [x] In a reader: a merge between the look and the read; damage in a file whose time changed; damage that keeps the store from being read again; verifying over and over while a writer in another goroutine writes and merges, with no damage found
+- [x] Shell: the report for no files, one record, several parts and more than ten keys; `verify` on a store with a damaged record that the shell opens without noticing, with and without `-read-only`
+- [ ] Benchmark of `Verify` (timed by hand on 2026-12-08)
+- [ ] `Verify` on a large store, and on one whose files are not in the operating system's cache

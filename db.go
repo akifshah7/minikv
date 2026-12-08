@@ -5,6 +5,7 @@
 // the next file when that one is full, and reads all the files back when it
 // is opened again. In memory it holds every key with the place of its
 // record in the files, but no values: Get reads the value from the file.
+// Write makes the puts and deletes of a Batch as one, all of them or none.
 // A data file that is full gets a hint file next to it, which lists its
 // keys and where their records are, and Open reads that instead of the
 // data file. Merge rewrites the files that are full so that they hold only
@@ -54,8 +55,21 @@ type DB struct {
 	// from Open to Close.
 	lock   *dirLock
 	closed bool
+	// readOnly says that the store was opened for reading only: it holds
+	// no lock, writes nothing, and follows what another program writes.
+	// active is then open for reading, and its size is how far it has
+	// been read. With no data file in dir yet, active is a file that is
+	// not open. See readonly.go.
+	readOnly bool
+	// loaded is what the data files were when a store that is open for
+	// reading only last read them all.
+	loaded *seenFiles
 	// afterMergeStep is nil, except in tests. See mergeStep.
 	afterMergeStep func(what string)
+	// failAppend is nil, except in tests. It is called before every
+	// append to a data file with what is about to be written, and makes
+	// the append fail in the way it returns, if that is not nil.
+	failAppend func(record []byte) *appendFault
 }
 
 // New returns an empty store that lives in memory only.
@@ -107,11 +121,23 @@ func New() *DB {
 // lock no longer. This needs flock: on a system without it, such as
 // Windows, nothing is locked.
 //
+// With Options.ReadOnly, Open takes no lock and changes nothing in dir,
+// which must exist, so it succeeds while another program has the store
+// open, and several programs can have it open that way at once. A dir
+// that holds no store yet is an empty one, until a program writes one.
+// Such a store only reads: Put, Delete, Write and Merge fail with
+// ErrReadOnly. It shows what the other program has written by the time of
+// each Get, Keys or Scan, also what it wrote after this Open, and of a
+// batch it shows all or nothing. See Options.ReadOnly.
+//
 // Call Close when done with the store.
 func Open(dir string, options *Options) (*DB, error) {
 	maxFileSize, err := options.maxFileSize()
 	if err != nil {
 		return nil, err
+	}
+	if options != nil && options.ReadOnly {
+		return openReadOnly(dir)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("minikv: %w", err)
@@ -213,6 +239,17 @@ func (db *DB) Close() error {
 	}
 	db.closed = true
 	db.closeReaders()
+	if db.readOnly {
+		// Nothing was written, and there is no lock. Without a data
+		// file in the directory, no file is open either.
+		if db.active.f == nil {
+			return nil
+		}
+		if err := db.active.f.Close(); err != nil {
+			return fmt.Errorf("minikv: %w", err)
+		}
+		return nil
+	}
 	err := db.active.close()
 	// Last, so that the next Open finds the data file synced and closed.
 	db.lock.release()
@@ -233,7 +270,24 @@ func (db *DB) closeReaders() {
 // the number of that file and the offset of the record in it. If the record
 // would take the file past the size limit, it starts the next file first
 // and writes the record there.
+//
+// record may also be the records of a batch, one after the other. They are
+// written as one and so stay together in one file.
+//
+// If the write fails, the file is left as it was before. If it cannot be,
+// the store takes no more writes; see dataFile.append.
 func (db *DB) appendRecord(record []byte) (file int, offset int64, err error) {
+	if db.closed {
+		return 0, 0, fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
+	}
+	if db.readOnly {
+		return 0, 0, ErrReadOnly
+	}
+	// Before the next file is started: the file that was stopped has to
+	// stay the newest, because only the newest file is repaired by Open.
+	if db.active.stopped != nil {
+		return 0, 0, db.active.stopped
+	}
 	// A file with no record in it takes any record, so that a record
 	// larger than the limit has somewhere to go.
 	empty := db.active.size <= int64(fileHeaderSize)
@@ -242,7 +296,11 @@ func (db *DB) appendRecord(record []byte) (file int, offset int64, err error) {
 			return 0, 0, err
 		}
 	}
-	offset, err = db.active.append(record)
+	var fault *appendFault
+	if db.failAppend != nil {
+		fault = db.failAppend(record)
+	}
+	offset, err = db.active.append(record, fault)
 	return db.active.number, offset, err
 }
 
@@ -330,7 +388,10 @@ func (db *DB) rollover() error {
 //
 // In a store from Open, Put first appends a record to the newest data file
 // and returns once the operating system has it. If that fails, Put returns the
-// error and the store keeps the value it had.
+// error and the store keeps the value it had: what was written of the record
+// is taken out of the file again. Should that fail as well, the store takes
+// no more writes until it is closed and opened again, and Put, Delete and
+// Write return an error that says so. Open cuts such a record off.
 func (db *DB) Put(key, value []byte) error {
 	if db.active == nil {
 		db.values[string(key)] = bytes.Clone(value)
@@ -365,11 +426,19 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	if db.closed {
 		return nil, fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
 	}
-	l, ok := db.index.get(key)
+	if db.readOnly {
+		if err := db.catchUp(); err != nil {
+			return nil, err
+		}
+	}
+	value, ok, err := db.lookup(key)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, ErrNotFound
 	}
-	return db.readValue(key, l)
+	return value, nil
 }
 
 // Delete removes key and its value. Deleting a key that is not in the store
@@ -377,7 +446,7 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 //
 // In a store from Open, Delete first appends a tombstone record to the
 // newest data file and returns once the operating system has it. If that fails, Delete
-// returns the error and the key stays as it was.
+// returns the error and the key stays as it was, as with Put.
 func (db *DB) Delete(key []byte) error {
 	if db.active == nil {
 		delete(db.values, string(key))
@@ -433,19 +502,23 @@ func (db *DB) Scan(start, end []byte, visit func(key, value []byte) bool) error 
 	if db.closed {
 		return fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
 	}
-	for _, k := range db.index.between(start, end) {
-		key := []byte(k)
-		l, ok := db.index.get(key)
-		if !ok {
-			continue
+	if db.readOnly {
+		if err := db.catchUp(); err != nil {
+			return err
 		}
+	}
+	for _, k := range db.index.between(start, end) {
 		// visit may have closed the store.
 		if db.closed {
 			return fmt.Errorf("minikv: the store is closed: %w", os.ErrClosed)
 		}
-		value, err := db.readValue(key, l)
+		key := []byte(k)
+		value, ok, err := db.lookup(key)
 		if err != nil {
 			return err
+		}
+		if !ok {
+			continue
 		}
 		if !visit(key, value) {
 			break
@@ -459,6 +532,12 @@ func (db *DB) Scan(start, end []byte, visit func(key, value []byte) bool) error 
 // may modify.
 func (db *DB) Keys() [][]byte {
 	if db.active != nil {
+		if db.readOnly && !db.closed {
+			// Keys has no error to return. If the look at what the
+			// writer has done fails, these are the keys of the look
+			// before, and the next Get or Scan reports what is wrong.
+			_ = db.catchUp()
+		}
 		return db.index.keys()
 	}
 	keys := make([][]byte, 0, len(db.values))

@@ -140,6 +140,33 @@ func (ix *index) inOrder() []string {
 	return ix.sorted
 }
 
+// len returns the number of keys.
+func (ix *index) len() int {
+	return len(ix.locations)
+}
+
+// each calls visit for every key with the location of its record, in no
+// order. visit must not change the index.
+func (ix *index) each(visit func(key string, l location)) {
+	for key, l := range ix.locations {
+		visit(key, l)
+	}
+}
+
+// offsetsIn returns the offsets of the records that the index has in the
+// data file with the given number, lowest first, and an empty list that is
+// not nil if it has none.
+func (ix *index) offsetsIn(file int) []int64 {
+	offsets := []int64{}
+	for _, l := range ix.locations {
+		if l.file == file {
+			offsets = append(offsets, l.offset)
+		}
+	}
+	slices.Sort(offsets)
+	return offsets
+}
+
 // indexEntry is a key with the location of its record.
 type indexEntry struct {
 	key string

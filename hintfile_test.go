@@ -39,7 +39,9 @@ func TestWriteHintFileRefusesDamagedDataFile(t *testing.T) {
 		{"cut inside a record header", whole[:5+17+6]},
 		{"damaged first record", flipped(5 + 14)},
 		{"damaged last record", flipped(len(whole) - 1)},
-		{"unknown flag", slices.Concat(whole, record(0x02, "k4", "v4"))},
+		{"unknown flag", slices.Concat(whole, record(0x08, "k4", "v4"))},
+		{"batch without its end", slices.Concat(whole, record(flagBatch, "k4", "v4"), record(flagBatch|flagTombstone, "k5", ""))},
+		{"batch without its end before a record", slices.Concat(whole, record(flagBatch, "k4", "v4"), put("k5", "v5"))},
 		{"tombstone with a value", slices.Concat(whole, record(flagTombstone, "k4", "v4"))},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -9,12 +9,12 @@ import (
 )
 
 // replay reads the records of the data file f, which has the given number,
-// in file order and applies each one to ix: a put makes its record the
-// location of its key, a tombstone removes its key. If hints is not nil,
-// every record is added to it as well. replay returns what scanRecords
-// returns.
-func replay(f *os.File, number int, ix *index, hints *hintWriter) (end, size int64, err error) {
-	return scanRecords(f, func(offset int64, h recordHeader, key []byte) {
+// in file order from the offset start on, where a record must start, and
+// applies each one to ix: a put makes its record the location of its key,
+// a tombstone removes its key. If hints is not nil, every record is added
+// to it as well. replay returns what scanRecords returns.
+func replay(f *os.File, number int, start int64, ix *index, hints *hintWriter) (end, whole, size int64, err error) {
+	return scanRecords(f, start, func(offset int64, h recordHeader, key []byte) {
 		if h.flags&flagTombstone != 0 {
 			ix.remove(key)
 		} else {
@@ -26,38 +26,60 @@ func replay(f *os.File, number int, ix *index, hints *hintWriter) (end, size int
 	})
 }
 
-// scanRecords reads the records of the data file f in file order and calls
-// visit for each one with the offset at which the record starts, its header
-// and its key. The key is only good until visit returns. scanRecords
-// returns the size of the file and the offset at which its good records
-// end.
+// scanRecords reads the records of the data file f in file order, from the
+// offset start on, which is that of the first record or one at which a
+// record starts that is not inside a batch, and calls visit for each one
+// with the offset at which the record starts, its header and its key. The key is only good until visit returns. The records of a
+// batch are held back until the last one of the batch has been read, and
+// visit is not called for those of a batch that is not complete.
 //
-// The two differ when the last record of the file is not whole: its bytes
-// stop before the record is complete, or they are all there but fail the
-// checksum. That is what a crash in the middle of a write leaves, and it is
-// for the caller to decide what to do about it. It is also what a record
-// in the middle of the file looks like when one of its lengths is damaged
-// and takes it to the end of the file or past it; findGoodRecord tells the
-// two apart. A record that fails its checksum with more bytes after it is
-// corruption, and an error.
-func scanRecords(f *os.File, visit func(offset int64, h recordHeader, key []byte)) (end, size int64, err error) {
+// scanRecords returns three offsets: size, the size of the file; whole,
+// where its good records end; and end, where the records that visit was
+// called for end. In a file that is intact all three are the same.
+//
+// whole is short of size when the last record of the file is not whole: its
+// bytes stop before the record is complete, or they are all there but fail
+// the checksum. That is what a crash in the middle of a write leaves, and
+// it is for the caller to decide what to do about it. It is also what a
+// record in the middle of the file looks like when one of its lengths is
+// damaged and takes it to the end of the file or past it; findGoodRecord
+// tells the two apart. A record that fails its checksum with more bytes
+// after it is corruption, and an error.
+//
+// end is short of whole when the last good records of the file are a batch
+// without its end, and is then where that batch starts. A crash in the
+// middle of the write of a batch leaves that too. Such a batch with a
+// record behind it that is not one of its own is an error: a write that
+// was cut short is the last thing in its file.
+func scanRecords(f *os.File, start int64, visit func(offset int64, h recordHeader, key []byte)) (end, whole, size int64, err error) {
 	info, err := f.Stat()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	size = info.Size()
-	offset := int64(fileHeaderSize)
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, offset, size-offset), 64<<10)
+	offset := start
+	end = offset
+	// No larger than what there is to read: a store that follows a writer
+	// scans a record or two at a time.
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, offset, size-offset), int(min(64<<10, max(size-offset, 0))))
 
 	var header [recordHeaderSize]byte
 	var body []byte
+	// The records of the batch that is being read, with their keys one
+	// after the other in heldKeys.
+	type heldRecord struct {
+		offset int64
+		h      recordHeader
+	}
+	var held []heldRecord
+	var heldKeys []byte
 	for offset < size {
 		remaining := size - offset
 		if remaining < recordHeaderSize {
 			break
 		}
 		if _, err := io.ReadFull(reader, header[:]); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		h := decodeRecordHeader(header[:])
 
@@ -73,7 +95,7 @@ func scanRecords(f *os.File, visit func(offset int64, h recordHeader, key []byte
 		}
 		body = body[:bodySize]
 		if _, err := io.ReadFull(reader, body); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 
 		sum := crc32.Update(crc32.Checksum(header[4:], crcTable), crcTable, body)
@@ -81,18 +103,34 @@ func scanRecords(f *os.File, visit func(offset int64, h recordHeader, key []byte
 			if recordSize == remaining {
 				break
 			}
-			return 0, 0, fmt.Errorf("corrupt record at offset %d: its checksum is %08x, but its bytes give %08x", offset, h.checksum, sum)
+			return 0, 0, 0, fmt.Errorf("corrupt record at offset %d: its checksum is %08x, but its bytes give %08x", offset, h.checksum, sum)
 		}
-		if h.flags&^flagTombstone != 0 {
-			return 0, 0, fmt.Errorf("record at offset %d has flags %02x, which this version does not know", offset, h.flags)
+		if !knownFlags(h.flags) {
+			return 0, 0, 0, fmt.Errorf("record at offset %d has flags %02x, which this version does not know", offset, h.flags)
 		}
 		if h.flags&flagTombstone != 0 && h.valueLen != 0 {
-			return 0, 0, fmt.Errorf("record at offset %d is a tombstone with a value of %d bytes", offset, h.valueLen)
+			return 0, 0, 0, fmt.Errorf("record at offset %d is a tombstone with a value of %d bytes", offset, h.valueLen)
 		}
-		visit(offset, h, body[:h.keyLen])
+		key := body[:h.keyLen]
+		switch {
+		case h.flags&flagBatch == 0 && len(held) > 0:
+			return 0, 0, 0, fmt.Errorf("the batch that starts at offset %d is not complete: the record at offset %d is not one of its records, and none before it ends the batch", end, offset)
+		case h.flags&flagBatch != 0 && h.flags&flagBatchEnd == 0:
+			held = append(held, heldRecord{offset, h})
+			heldKeys = append(heldKeys, key...)
+		default:
+			rest := heldKeys
+			for _, r := range held {
+				visit(r.offset, r.h, rest[:r.h.keyLen])
+				rest = rest[r.h.keyLen:]
+			}
+			held, heldKeys = held[:0], heldKeys[:0]
+			visit(offset, h, key)
+			end = offset + recordSize
+		}
 		offset += recordSize
 	}
-	return offset, size, nil
+	return end, offset, size, nil
 }
 
 // goodRecordSearchLimit is how many bytes a search for a good record may
@@ -155,7 +193,7 @@ func searchGoodRecord(f *os.File, bad, size int64, endsFile bool) (at int64, fou
 		for i := int64(0); i+recordHeaderSize <= n; i++ {
 			header := window[i : i+recordHeaderSize]
 			h := decodeRecordHeader(header)
-			if h.flags&^flagTombstone != 0 || (h.flags&flagTombstone != 0 && h.valueLen != 0) {
+			if !knownFlags(h.flags) || (h.flags&flagTombstone != 0 && h.valueLen != 0) {
 				continue
 			}
 			bodySize := int64(h.keyLen) + int64(h.valueLen)

@@ -80,12 +80,12 @@ func writeHintFile(dir string, number int) error {
 		if err := checkHeader(data); err != nil {
 			return err
 		}
-		end, size, err := scanRecords(data, hints.add)
+		end, whole, size, err := scanRecords(data, int64(fileHeaderSize), hints.add)
+		if err == nil {
+			err = notIntact(end, whole, size, "the data file")
+		}
 		if err != nil {
 			return err
-		}
-		if end != size {
-			return fmt.Errorf("incomplete or corrupt record at offset %d, at the end of the data file", end)
 		}
 		hints.finish(size)
 		return hints.commit()
@@ -139,8 +139,12 @@ func (hw *hintWriter) write(b []byte) {
 
 // add writes the entry of the record at offset in the data file, which has
 // the header h and the key key. Records must be added in file order.
+//
+// The entry does not say whether the record is one of a batch. A hint file
+// is for a data file that takes no more records, and every batch in such a
+// file is complete.
 func (hw *hintWriter) add(offset int64, h recordHeader, key []byte) {
-	hw.entry = append(hw.entry[:0], h.flags)
+	hw.entry = append(hw.entry[:0], h.flags&flagTombstone)
 	hw.entry = binary.LittleEndian.AppendUint32(hw.entry, h.keyLen)
 	hw.entry = binary.LittleEndian.AppendUint32(hw.entry, h.valueLen)
 	hw.entry = binary.LittleEndian.AppendUint64(hw.entry, uint64(offset))

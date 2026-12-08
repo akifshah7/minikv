@@ -33,6 +33,30 @@ func wantLocked(t *testing.T, path string) {
 	}
 }
 
+// Stores that are open for reading only take no lock and are not kept out
+// by it, and for writing the store is still open only once.
+func TestReadOnlyOpenLeavesTheLockAlone(t *testing.T) {
+	dir := t.TempDir()
+	w := mustOpen(t, dir)
+	defer w.Close()
+	mustPut(t, w, "a", "1")
+
+	first := mustOpenReadOnly(t, dir)
+	defer first.Close()
+	second := mustOpenReadOnly(t, dir)
+	defer second.Close()
+	wantLocked(t, dir)
+
+	// A reader that stays open keeps no writer out once the first is gone.
+	mustClose(t, w)
+	w = mustOpen(t, dir)
+	mustPut(t, w, "b", "2")
+	wantLocked(t, dir)
+	for _, r := range []*minikv.DB{first, second} {
+		wantState(t, r, map[string]string{"a": "1", "b": "2"})
+	}
+}
+
 func TestOpenRefusesAStoreThatIsOpen(t *testing.T) {
 	dir := t.TempDir()
 	db := mustOpen(t, dir)

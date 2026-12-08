@@ -17,6 +17,26 @@ type Options struct {
 	// Zero means DefaultMaxFileSize. The limit is not stored with the
 	// data: a store may be opened with a different one each time.
 	MaxFileSize int64
+
+	// ReadOnly opens the store for reading only, next to a program that
+	// has it open for writing, or to none. Open then takes no lock,
+	// creates nothing and changes nothing in the directory, which must
+	// exist, and the other settings are not used. Put, Delete, Write and
+	// Merge fail with ErrReadOnly. A directory that holds no store yet is
+	// an empty store, and shows what a program writes there later.
+	//
+	// Such a store shows what is in the files, not what they held when it
+	// was opened: every Get, Keys and Scan first reads what the other
+	// program has written since, and after a merge by that program it
+	// reads the files again. It shows a batch whole or not at all, and a
+	// record once the operating system has all of it. A Get costs three
+	// more system calls for that.
+	//
+	// It repairs nothing. A record or a batch at the end of the newest
+	// data file that is not whole is left where it is and not shown; if
+	// it stays that way, because a crash cut it short, the next Open
+	// without ReadOnly removes it.
+	ReadOnly bool
 }
 
 // maxFileSize returns the limit that o asks for.

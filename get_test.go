@@ -152,7 +152,10 @@ func TestGetFailsOnRecordOfAnotherKey(t *testing.T) {
 		rawRecord(0x00, "k", "2v2"),
 		rawRecord(0x00, "k2v", "2"),
 		rawRecord(0x01, "k2", "v2"),
-		rawRecord(0x02, "k2", "v2"),
+		rawRecord(0x08, "k2", "v2"),
+		// The end of a batch on a record that is not in one.
+		rawRecord(0x04, "k2", "v2"),
+		rawRecord(0x03, "k2", "v2"),
 	} {
 		writeAt(t, path, 22, other)
 		wantGetError(t, db, "k2", fileName(1), "offset 22", "not the record")

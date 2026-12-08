@@ -11,7 +11,7 @@ import (
 	"minikv"
 )
 
-const usage = `usage: minikv [-dir <path> [-max-file-size <bytes>]]
+const usage = `usage: minikv [-dir <path> [-max-file-size <bytes> | -read-only]]
   -dir <path>   keep the store in this directory, which is created if it
                 does not exist. Without -dir the store is in memory only
                 and nothing is saved.
@@ -19,6 +19,11 @@ const usage = `usage: minikv [-dir <path> [-max-file-size <bytes>]]
                 start the next data file (000002.data and so on) when a
                 record would take the newest one past this size. The
                 default is 67108864, which is 64 MiB.
+  -read-only    only read the store in the directory, which must be there.
+                This also works while another shell or program has the
+                store open, and shows what that one writes. put and
+                delete are refused. A directory with no store in it yet
+                is an empty store, until another one writes there.
 `
 
 func main() {
@@ -35,6 +40,7 @@ func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) i
 	flags.Usage = func() { io.WriteString(errOut, usage) }
 	dir := flags.String("dir", "", "")
 	maxFileSize := flags.Int64("max-file-size", minikv.DefaultMaxFileSize, "")
+	readOnly := flags.Bool("read-only", false, "")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return 0
 	} else if err != nil {
@@ -53,6 +59,12 @@ func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) i
 	case given["max-file-size"] && !dirGiven:
 		fmt.Fprintf(errOut, "minikv: -max-file-size needs -dir, a store in memory has no files\n%s", usage)
 		return 2
+	case *readOnly && !dirGiven:
+		fmt.Fprintf(errOut, "minikv: -read-only needs -dir, the directory of the store to read\n%s", usage)
+		return 2
+	case *readOnly && given["max-file-size"]:
+		fmt.Fprintf(errOut, "minikv: -max-file-size has no use with -read-only, which writes no file\n%s", usage)
+		return 2
 	case *maxFileSize <= 0:
 		fmt.Fprintf(errOut, "minikv: -max-file-size is %d, it must be at least 1\n%s", *maxFileSize, usage)
 		return 2
@@ -64,14 +76,16 @@ func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) i
 	}
 	if dirGiven {
 		var err error
-		if db, err = minikv.Open(*dir, &minikv.Options{MaxFileSize: *maxFileSize}); errors.Is(err, minikv.ErrLocked) {
-			fmt.Fprintf(errOut, "minikv: the store in %s is already open in another shell or program. Leave that one first: a store can be open only once at a time.\n", *dir)
+		if db, err = minikv.Open(*dir, &minikv.Options{MaxFileSize: *maxFileSize, ReadOnly: *readOnly}); errors.Is(err, minikv.ErrLocked) {
+			fmt.Fprintf(errOut, "minikv: the store in %s is already open in another shell or program. Leave that one first, or start this one with -read-only to read the store while that one has it: a store can be open for writing only once at a time.\n", *dir)
 			return 1
 		} else if err != nil {
 			fmt.Fprintln(errOut, err)
 			return 1
 		}
-		if interactive {
+		if interactive && *readOnly {
+			banner = readOnlyBanner(*dir, countKeys(db))
+		} else if interactive {
 			banner = dirBanner(*dir, countKeys(db))
 		}
 	}
