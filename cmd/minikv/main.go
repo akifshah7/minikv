@@ -58,7 +58,10 @@ func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) i
 		return 2
 	}
 
-	db, banner := minikv.New(), memoryBanner
+	db, banner := minikv.New(), ""
+	if interactive {
+		banner = memoryBanner
+	}
 	if dirGiven {
 		var err error
 		if db, err = minikv.Open(*dir, &minikv.Options{MaxFileSize: *maxFileSize}); errors.Is(err, minikv.ErrLocked) {
@@ -68,10 +71,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) i
 			fmt.Fprintln(errOut, err)
 			return 1
 		}
-		banner = dirBanner(*dir, len(db.Keys()))
-	}
-	if !interactive {
-		banner = ""
+		if interactive {
+			banner = dirBanner(*dir, countKeys(db))
+		}
 	}
 
 	status := 0
@@ -84,6 +86,14 @@ func run(args []string, in io.Reader, out, errOut io.Writer, interactive bool) i
 		status = 1
 	}
 	return status
+}
+
+// countKeys returns the number of keys in db, for the banner. Keys sorts
+// and copies every key, which in a large store takes nearly as long as
+// opening it, so run asks for the count only when it shows the banner. It
+// is a variable so that tests can see whether it was called.
+var countKeys = func(db *minikv.DB) int {
+	return len(db.Keys())
 }
 
 // isTerminal reports whether f looks like a terminal. The standard library

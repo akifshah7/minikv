@@ -172,6 +172,18 @@ func (ix *index) before(file int) []indexEntry {
 	return entries
 }
 
+// sizesBefore returns, for every data file with a number below file that
+// holds the record of a key, the size in bytes of those records together.
+func (ix *index) sizesBefore(file int) map[int]int64 {
+	sizes := make(map[int]int64)
+	for key, l := range ix.locations {
+		if l.file < file {
+			sizes[l.file] += recordHeaderSize + int64(len(key)) + int64(l.valueLen)
+		}
+	}
+	return sizes
+}
+
 // set makes the location in each of entries the location of the record of
 // its key.
 func (ix *index) set(entries []indexEntry) {

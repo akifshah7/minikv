@@ -22,6 +22,12 @@ const mergeTempSuffix = ".data.tmp"
 // is. Merge does nothing in a store that has only that one file, and in a
 // store from New.
 //
+// Merge also does nothing when there is nothing to drop: when every record
+// in the files that are full is the current value of its key. It reads no
+// file to find that out. The files then stay as they are, with the numbers
+// they have, also when another Options.MaxFileSize would fill them
+// differently.
+//
 // The records that are kept are copied, in the order in which they were
 // written, into new data files that are numbered from 000001 and filled up
 // to Options.MaxFileSize, each with its hint file. Those then take the
@@ -62,7 +68,7 @@ func (db *DB) Merge() error {
 			older = append(older, number)
 		}
 	}
-	if len(older) == 0 {
+	if len(older) == 0 || db.nothingToDrop(older) {
 		return nil
 	}
 
@@ -154,6 +160,30 @@ func (db *DB) Merge() error {
 		}
 	}
 	return nil
+}
+
+// nothingToDrop reports whether every record in the data files with the
+// given numbers, which are all but the newest, is the record of the current
+// value of its key, so that a merge would drop nothing.
+//
+// It reads no file. A data file is its header and its records, so it holds
+// nothing but current records exactly when their sizes, which the index
+// knows, add up to the size of the file.
+//
+// A file whose size cannot be had counts as one with something to drop,
+// and so does a file that the index has records in and that is not among
+// the given ones, because it is gone. Merge then goes on as it would have,
+// and reports what is wrong when it comes to read the file.
+func (db *DB) nothingToDrop(older []int) bool {
+	current := db.index.sizesBefore(db.active.number)
+	for _, number := range older {
+		info, err := os.Stat(filepath.Join(db.dir, dataFileName(number)))
+		if err != nil || info.Size() != int64(fileHeaderSize)+current[number] {
+			return false
+		}
+		delete(current, number)
+	}
+	return len(current) == 0
 }
 
 // install gives the merged file m its real name, where it replaces the old

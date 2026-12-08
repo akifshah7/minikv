@@ -1,5 +1,151 @@
 # Changelog
 
+## 2026-12-08: end of the speed round
+
+A round about speed after the bug round, because the store felt slow with many keys. Puts, gets, the start of the shell and a merge were measured on stores of 100,000 to 200,000 small keys, and two things were changed, in the two entries below this one. This entry closes the round; it adds no code.
+
+### State at the end of the round
+
+- **`Put` and `Get` were not the problem.** Both take about 1.5 µs with 200,000 keys, and neither slows down as the store fills.
+- **The start of the shell was.** A script that started a shell for each `get` paid about 180 ms each time on 200,000 keys. It is about 100 ms now: the shell no longer counts the keys for a banner that it does not show. What is left is `Open` filling the index.
+- **A merge takes about 2 µs for each record it keeps**, 190 ms for 100,000 keys of which most were overwritten three times. A merge with nothing to drop took as long; it takes 3 ms now, because `Merge` sees from the index and the file sizes that there is nothing to drop and returns.
+- Still missing from v1, as before: the sync modes, safety for concurrent use, and stopping after a write that fails part-way.
+- Nothing from this round is committed.
+
+### Decided
+
+- **The index fill in `Open` waits.** It is the largest part of what is left of a start, and an open design item.
+- **A merge is skipped only when there is nothing at all to drop**, and such a merge neither re-packs the files nor checks their records. See the entry below.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, 162 tests, three more than at the end of the bug round, in about 52 s. One more run without the race detector passes too, in about 31 s, with no test skipped. Nothing failed, so nothing needed fixing.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- The fuzzers were not run beyond their saved inputs, which `go test` runs.
+- Of the benchmarks only the two of `Merge` were run, with a third of their records. The others do not touch what changed.
+- `scratch/` is empty again and never held more than 40 MB: 37.4 MB at the most, during the merge of 200,000 keys. `bin/` holds the shell that was built last.
+
+### Found
+
+Things that came up during the round and are not dealt with. All are items in `FEATURES.md` now.
+
+- **A store that fits in one data file is never merged.** `Merge` leaves the newest file alone, and with the default limit of 64 MiB a small store is nothing but that file.
+- **`Open` on 200,000 keys in one data file takes about 100 ms**, about 70 ms of it filling the map of the index, and the garbage collector runs six times.
+- **A start on a terminal still counts the keys** by sorting and copying them, about 70 ms with 200,000 keys.
+- **The shell writes every reply with its own write call.** 200,000 piped puts take about 0.75 s through the shell, and the puts alone 0.3 s in the library. How much of the difference those writes are was not measured.
+- **One `Put` of a new key in a thousand takes over 120 µs**, probably while the map of the index grows. Not confirmed.
+- **Gets from files that are not in the cache** take 0.3 to 0.4 ms each at first. Only measured on 9 MB, which is back in the cache after 10,000 gets.
+- **A merge spends about 43% of its time on one read call for each record and about 30% on sorting the list of them.**
+- **There is no benchmark of `Put` and none of the start of the shell**, and the merge benchmarks need 60 MB at their full size.
+- **The Go tools write to the home folder** unless `GOCACHE` and `XDG_CONFIG_HOME` point into the repository as well as `TMPDIR` and `GOTMPDIR`.
+
+### Changed
+
+- `FEATURES.md`: the two changes ticked in Stages 2 and 4, with their tests; the items for the points under Found, in Stages 2, 3, 4 and 5; its first paragraph.
+
+## 2026-12-08: speed round, a merge with nothing to drop does nothing
+
+The second change of the round about speed. `Merge` was timed for the first time on a store with records to drop, and a second merge straight after the first took as long as the first, to copy every record and drop none. Now it returns at once.
+
+### Measured
+
+Before the change, with throwaway programs in `scratch/` that are gone. Keys of 16 bytes and values of 16 bytes, a file limit of 1 MiB, the files in the operating system's cache, 88% or more of the CPU idle at the start of every run. With the default limit of 64 MiB a store of this size is one data file and `Merge` does nothing.
+
+| Store | Records kept, of those in the older files | One merge |
+|---|---|---|
+| 100,000 keys, 80% of them overwritten 3 times | 86,000 of 326,000 | 167 to 248 ms |
+| 50,000 keys, 80% overwritten 8 times | 30,000 of 350,000 | 64 to 94 ms |
+| 100,000 keys, nothing overwritten | 93,000 of 93,000 | 141 to 209 ms |
+| 200,000 keys, 40% overwritten once | 200,000 of 280,000 | 347 to 456 ms |
+
+- **About 2 µs for each record that is kept**, whatever is dropped.
+- The first store went from 26.1 MB in 15 data files to 7.3 MB in 5, and `Open` from 104 to 187 ms to 35 to 43 ms. While the merge ran the directory held 32.8 MB at the most.
+- **A second merge, with nothing to drop, took 142 to 193 ms** on the first store.
+- Where a merge of the first store spends its CPU time, from a profile over 20 merges: about 43% reading the kept records, each with its own read call; about 30% listing them and sorting them by file and offset; about 9% writing the merged files and their hint files; about 9% pointing the index at the new records. The syncs are roughly 20 to 50 ms of the 190.
+- 200,000 keys with most of them overwritten a few times were not measured: that store is about 53 MB before the merge, more than `scratch/` may hold.
+
+After the change, on the first store, five runs: the first merge takes 163 to 205 ms as before, **the second 2.5 to 4.2 ms**, and one after the store is opened again 2.9 to 6.2 ms.
+
+### Added
+
+- **`Merge` does nothing when no older file holds a record to drop** (`merge.go`, `index.go`). It returns before the sync of the newest file, with nothing read or written.
+- **How it knows, without reading a file.** A data file is its header and its records. The index has the size of every current record, so an older file holds only current records exactly when those sizes and the header add up to the size of the file. `Merge` goes over the index once and asks for the size of each older file.
+- **When in doubt it merges.** A file whose size cannot be read counts as having something to drop, and so does a file that the index has records in and that is no longer in the directory. `Merge` then goes on and fails on that file as it did. The second case was missing at first; `TestMergeFailsWhenAnOlderFileIsGone` caught it.
+- **Tests** (`merge_test.go`). `TestMergeWithNothingToDrop`: the directory is unchanged and `Merge` reports no step and no sync, in a store that was only put into, opened again with the same and with other limits, straight after a merge, and with new keys since; then one overwrite, and the next merge drops it. `TestMergeWithOneRecordToDrop`: six ways for one record to be out of date, each in the session that made it and after opening again, must all be merged.
+- Each of these makes a test fail: never skipping, always skipping, and leaving out the check for a file that is gone.
+- **`BenchmarkMergeNothingToDrop`** (`bench_test.go`), for what the check costs.
+
+### Decided
+
+- **Skipped only when there is nothing at all to drop.** One record that is out of date, or one tombstone, in any older file and every older file is rewritten as before. Skipping a merge that would gain little is still open.
+- **A merge with nothing to drop does not re-pack.** Opened with another `MaxFileSize`, `Merge` used to refill the older files to the new limit even when it dropped nothing. Now they stay until there is something to drop, and so does a gap in the file numbers.
+- **And it checks nothing.** A merge that copies a current record reads it and fails if it is damaged. A merge that is skipped reads no record, so it does not notice. `Get` still does.
+- **The sizes are added up at each `Merge`**, not kept up to date by `Put` and `Delete`. It is one pass over the index, and nothing else in the store has to know about it.
+
+### Changed
+
+- **`BenchmarkMerge` puts one key again before each merge**, with the clock stopped. Its store had nothing to drop, so it would have measured the skip from now on.
+- `TestMergeFailsOnADamagedRecordThatItKeeps` and `TestMergeReplacesLeftoverTemporaryFiles` ran on a store with nothing to drop and now run on one with a record that is out of date (`openStoreWithARecordToDrop`).
+- `DESIGN.md` (Merge, Open), `FEATURES.md` (Stage 4) and `README.md` updated to match.
+- The entry below said where the directories of `t.TempDir()` were; corrected.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, in about 50 s.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- `BenchmarkMerge` and `BenchmarkMergeNothingToDrop` ran with a third of their records, 8 MiB in place of 24, by a change to `benchOpenBytes` that was taken out again, so that the directory stayed under 40 MB. With 53,000 keys and 128-byte values a merge takes 103 to 112 ms and a skipped one 1.1 ms; with 2,000 keys and 4,096-byte values 42 to 43 ms and 0.08 ms. So `BenchmarkMerge` still merges. At their full size they were not run.
+- Every key had its latest value after the merges that were timed, before and after the change.
+- `scratch/` is empty again, the build cache and the test directories under `bin/` are removed, and `bin/` holds the shell that was built last.
+
+### Left for later
+
+- **The benchmarks at their full size.** They hold about 60 MB while a merge runs.
+- **Skipping a merge that would drop little**, and whether a skipped merge should still re-pack. Items in `FEATURES.md`, Stage 4.
+- **The two things a merge spends most of its time on**, a read call for each record and the sort. The first is an item in `FEATURES.md`, Stage 4, which now has a profile behind it.
+- Nothing is committed.
+
+## 2026-12-08: speed round, a start without a banner does not count the keys
+
+The first change of a round about speed. A script that started a shell for each `get` on a store of 200,000 keys felt slow. Puts and gets were measured first and are not it; the start of the shell is. This entry takes the larger and simpler part of that away.
+
+### Measured
+
+All on a store of 200,000 keys of 16 bytes with values of 16 bytes, 9 MB in one data file, read from the operating system's cache. The machine is shared, so only runs that started with 85% or more of the CPU idle were kept. The programs that took the numbers were throwaway ones in `scratch/` and are gone.
+
+- **`Put`:** 570,000 to 730,000 new keys a second, 1.4 to 1.8 µs each, and the same for overwrites. The last 10,000 puts are as fast as the first.
+- **`Get`** of random keys: 620,000 to 710,000 a second, 1.4 to 1.6 µs each, the same with the keys spread over nine data files. With the files dropped from the cache the first 100 gets take 30 to 40 ms and the first 10,000 about 0.4 s.
+- **A start of the shell on that store: about 180 ms**, median of 25 fresh processes, and a single `get` in a new shell the same.
+  - `Open`, about 100 ms: about 70 ms putting the keys into the map of the index, more than half of that the map growing; about 18 ms reading the file; about 6 ms of checksums.
+  - `len(db.Keys())` for the banner, about 70 ms: about 55 ms sorting the keys and about 10 ms copying them. It ran in every start, and the banner was thrown away when the input was not a terminal.
+  - Starting and ending the process, the lock and `Close`: under 3 ms.
+  - The garbage collector runs six times in a start and takes about a fifth of the CPU time.
+- The split inside `Open` and `Keys` is from a CPU profile over 40 starts; the rest is timed directly. The numbers move a lot from run to run: `Open` 60 to 150 ms, the count 60 to 110 ms.
+- **After the change** a `get` in a new shell with piped input takes 98 ms where it took 184 ms: medians of 30 runs each, the two programs taking turns, ranges 73 to 128 ms and 141 to 218 ms.
+
+### Changed
+
+- **The shell counts the keys only when it shows the banner** (`cmd/minikv/main.go`). With piped input there is no banner, so `Keys` is not called at the start. What the shell prints is the same in both cases.
+- The count goes through a variable, `countKeys`, so that a test can see whether it was asked for.
+- `DESIGN.md` (Shell) and `FEATURES.md` (Stage 2) updated to match.
+
+### Added
+
+- `TestKeysAreCountedOnlyForTheBanner` (`cmd/minikv/main_test.go`): no count in three runs without a banner, with and without `-dir`, and one count in a run with a banner, which shows the right number. It fails when the count is taken before the banner is decided on.
+
+### Checked
+
+- `go test -count=1 -race ./...`: both packages pass, in about 50 s.
+- `go vet ./...`, also for macOS and Windows, and `gofmt -l` are clean, and `cmd/minikv` builds.
+- The banner was not looked at on a real terminal; `TestBannerSaysWhereTheStoreIs` and the new test run the program as if it were on one.
+- `TMPDIR` pointed into `scratch/`, and `GOTMPDIR`, `GOCACHE` and `XDG_CONFIG_HOME` into `bin/`, so that neither the tests nor the Go tools wrote to `/tmp` or the home folder. The directories of `t.TempDir()` were under `bin/` too: with `GOTMPDIR` set, this Go puts them there and not where `TMPDIR` points. The build cache does not fit in `scratch/`: it is 39 MB for the shell alone. All of it is removed again; `scratch/` is empty and `bin/` holds the shell that was built last.
+
+### Left for later
+
+- **A start on a terminal still counts the keys through `Keys`**, about 70 ms with 200,000 keys. A count that does not sort and copy them needs something new in the library. An item in `FEATURES.md`, Stage 2.
+- **The 100 ms of `Open`**, most of it filling the map of the index. That is the item about building the index faster in `FEATURES.md`, Stage 5, which this measurement agrees with. Filling a map of 200,000 keys by itself took about 88 ms when the map grew as it went and about 37 ms when it was made with room for them; that was not tried inside minikv.
+- **There is still no benchmark of `Put` in `bench_test.go`**, and none of the start of the shell.
+- Nothing is committed.
+
 ## 2026-12-08: end of the bug round
 
 A round of bugs after the scans, with no new features. Five reports were looked at, each reproduced before anything was changed. Two were bugs and are fixed, in the two entries below this one. This entry closes the round; it adds no code.

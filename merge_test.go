@@ -339,6 +339,146 @@ func TestMergeWithNothingToMerge(t *testing.T) {
 	})
 }
 
+// openStoreWithARecordToDrop returns the store of openTwoFileStore with two
+// more puts, which give Merge something to do: k3 a second time, which
+// fills 000002.data and leaves the first record of k3 out of date, and k4
+// in 000003.data, the newest file.
+func openStoreWithARecordToDrop(t *testing.T) (db *minikv.DB, dir string) {
+	t.Helper()
+	db, dir = openTwoFileStore(t)
+	mustPut(t, db, "k3", "v3")
+	mustPut(t, db, "k4", "v4")
+	wantFiles(t, dir,
+		[]record{putRecord("k1", "v1"), putRecord("k2", "v2")},
+		[]record{putRecord("k3", "v3"), putRecord("k3", "v3")},
+		[]record{putRecord("k4", "v4")})
+	return db, dir
+}
+
+// wantNoMerge calls Merge on a store in which it has nothing to drop, and
+// checks that it does nothing: no step, no sync, and the directory and the
+// store as they were.
+func wantNoMerge(t *testing.T, db *minikv.DB, dir string, want map[string]string) {
+	t.Helper()
+	before := readDir(t, dir)
+	db.AfterMergeStep(func(what string) {
+		t.Errorf("Merge had nothing to drop, and yet: %s", what)
+	})
+	mustMerge(t, db)
+	db.AfterMergeStep(nil)
+	wantDirUnchanged(t, dir, before)
+	wantState(t, db, want)
+}
+
+// When every record in the older files is the current one of its key, a
+// merge would copy them all and drop nothing, so Merge leaves the files
+// alone.
+func TestMergeWithNothingToDrop(t *testing.T) {
+	t.Run("a store that was only put into", func(t *testing.T) {
+		dir := t.TempDir()
+		db := mustOpenWith(t, dir, 39)
+		want := make(map[string]string)
+		for i := 1; i <= 5; i++ {
+			key, value := fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i)
+			mustPut(t, db, key, value)
+			want[key] = value
+		}
+		wantNames(t, dir, fileName(1), hintName(1), fileName(2), hintName(2), fileName(3))
+		wantNoMerge(t, db, dir, want)
+
+		// Opened again, the index comes from the hint files. And the
+		// files stay also when another limit would fill them differently.
+		for _, limit := range []int64{39, 1000, 1} {
+			mustClose(t, db)
+			db = mustOpenWith(t, dir, limit)
+			wantNoMerge(t, db, dir, want)
+		}
+		mustClose(t, db)
+	})
+
+	t.Run("a store that was just merged", func(t *testing.T) {
+		db, dir := openStoreWithARecordToDrop(t)
+		want := map[string]string{"k1": "v1", "k2": "v2", "k3": "v3", "k4": "v4"}
+		mustMerge(t, db)
+		wantMerged(t, dir, 39, want)
+		wantNoMerge(t, db, dir, want)
+
+		// New keys leave nothing to drop either, in the files that fill
+		// up behind the merged ones.
+		mustPut(t, db, "k5", "v5")
+		mustPut(t, db, "k6", "v6")
+		want["k5"], want["k6"] = "v5", "v6"
+		wantNames(t, dir, fileName(1), hintName(1), fileName(2), hintName(2), fileName(3), hintName(3), fileName(4))
+		wantNoMerge(t, db, dir, want)
+		mustClose(t, db)
+		db = mustOpenWith(t, dir, 39)
+		defer db.Close()
+		wantNoMerge(t, db, dir, want)
+
+		// And the next record that is out of date is dropped.
+		mustPut(t, db, "k1", "v7")
+		want["k1"] = "v7"
+		mustMerge(t, db)
+		wantState(t, db, want)
+		wantMerged(t, dir, 39, want)
+	})
+}
+
+// One record that is not current, anywhere in the older files, is enough
+// for Merge to rewrite them. The store is that of openTwoFileStore, in
+// which 000002.data, the newest file, has room for one more record.
+func TestMergeWithOneRecordToDrop(t *testing.T) {
+	next := func(t *testing.T, db *minikv.DB) { mustPut(t, db, "k4", "v4") } // 000003.data
+	for _, test := range []struct {
+		name   string
+		change func(t *testing.T, db *minikv.DB)
+		want   map[string]string
+	}{
+		{"a key of an older file put again, into the newest file",
+			func(t *testing.T, db *minikv.DB) { mustPut(t, db, "k1", "v9") },
+			map[string]string{"k1": "v9", "k2": "v2", "k3": "v3"}},
+		{"a key of an older file deleted, with the tombstone in the newest file",
+			func(t *testing.T, db *minikv.DB) { mustDelete(t, db, "k1") },
+			map[string]string{"k2": "v2", "k3": "v3"}},
+		{"a key twice in one older file",
+			func(t *testing.T, db *minikv.DB) { mustPut(t, db, "k3", "v9"); next(t, db) },
+			map[string]string{"k1": "v1", "k2": "v2", "k3": "v9", "k4": "v4"}},
+		{"a key of an older file put again, into a later older file",
+			func(t *testing.T, db *minikv.DB) { mustPut(t, db, "k1", "v9"); next(t, db) },
+			map[string]string{"k1": "v9", "k2": "v2", "k3": "v3", "k4": "v4"}},
+		{"the tombstone of a key that was never there, in an older file",
+			func(t *testing.T, db *minikv.DB) { mustDelete(t, db, "k0"); next(t, db) },
+			map[string]string{"k1": "v1", "k2": "v2", "k3": "v3", "k4": "v4"}},
+		{"an older file that holds nothing current",
+			func(t *testing.T, db *minikv.DB) { mustDelete(t, db, "k3"); next(t, db) },
+			map[string]string{"k1": "v1", "k2": "v2", "k4": "v4"}},
+	} {
+		for _, reopen := range []bool{false, true} {
+			name := test.name
+			if reopen {
+				name += ", opened again"
+			}
+			t.Run(name, func(t *testing.T) {
+				db, dir := openTwoFileStore(t)
+				defer func() { db.Close() }()
+				test.change(t, db)
+				if reopen {
+					mustClose(t, db)
+					db = mustOpenWith(t, dir, 39)
+				}
+				steps := 0
+				db.AfterMergeStep(func(string) { steps++ })
+				mustMerge(t, db)
+				if steps == 0 {
+					t.Fatal("Merge did nothing")
+				}
+				wantState(t, db, test.want)
+				wantMerged(t, dir, 39, test.want)
+			})
+		}
+	}
+}
+
 func TestMergeAfterCloseFails(t *testing.T) {
 	db, dir := openTwoFileStore(t)
 	mustClose(t, db)
@@ -503,7 +643,7 @@ func TestMergeWithASmallerLimitThanTheFilesWereWrittenWith(t *testing.T) {
 // fail, name the file and the offset, and leave the store and its files as
 // they were.
 func TestMergeFailsOnADamagedRecordThatItKeeps(t *testing.T) {
-	db, dir := openTwoFileStore(t)
+	db, dir := openStoreWithARecordToDrop(t)
 	defer db.Close()
 	path := filepath.Join(dir, fileName(1))
 	intact := mustReadFile(t, path)
@@ -529,7 +669,7 @@ func TestMergeFailsOnADamagedRecordThatItKeeps(t *testing.T) {
 	}
 
 	mustMerge(t, db)
-	want := map[string]string{"k1": "v1", "k2": "v2", "k3": "v3"}
+	want := map[string]string{"k1": "v1", "k2": "v2", "k3": "v3", "k4": "v4"}
 	wantState(t, db, want)
 	wantMerged(t, dir, 39, want)
 }
@@ -584,14 +724,14 @@ func TestMergeFailsWhenAnOlderFileIsGone(t *testing.T) {
 // Files with the temporary names that Merge writes under, which are there
 // when it starts, are replaced and do not stay.
 func TestMergeReplacesLeftoverTemporaryFiles(t *testing.T) {
-	db, dir := openTwoFileStore(t)
+	db, dir := openStoreWithARecordToDrop(t)
 	defer db.Close()
 	for _, name := range []string{fileName(1) + ".tmp", hintName(1) + ".tmp"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("left over ", 100)), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	want := map[string]string{"k1": "v1", "k2": "v2", "k3": "v3"}
+	want := map[string]string{"k1": "v1", "k2": "v2", "k3": "v3", "k4": "v4"}
 
 	mustMerge(t, db)
 	wantState(t, db, want)

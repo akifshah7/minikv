@@ -252,14 +252,27 @@ func removeHintFiles(b *testing.B, dir string) {
 }
 
 // BenchmarkMerge measures Merge on the store that BenchmarkOpen opens, for
-// the same three value sizes. Every record is current, so a merge drops
-// nothing: it copies the six older data files, about 24 MiB, and the next
-// merge finds the same to do. The files it reads are in the operating
-// system's cache.
+// the same three value sizes. Before each merge, with the clock stopped, one
+// key of the oldest records is put again, so that one record in the older
+// files is out of date: without one, Merge has nothing to drop and does
+// nothing. Every other record is current, so a merge copies the six older
+// data files, about 24 MiB, all but whole. The files it reads are in the
+// operating system's cache.
 //
 // While a merge runs, the directory holds the old files and the new ones,
 // about 60 MB at the most.
 func BenchmarkMerge(b *testing.B) {
+	benchmarkMerge(b, true)
+}
+
+// BenchmarkMergeNothingToDrop measures Merge on the same store with every
+// record current: what it costs Merge to find out that it has nothing to
+// drop.
+func BenchmarkMergeNothingToDrop(b *testing.B) {
+	benchmarkMerge(b, false)
+}
+
+func benchmarkMerge(b *testing.B, drop bool) {
 	for _, valueSize := range []int{128, 1024, 4096} {
 		b.Run(fmt.Sprintf("value=%d", valueSize), func(b *testing.B) {
 			dir := b.TempDir()
@@ -281,10 +294,28 @@ func BenchmarkMerge(b *testing.B) {
 				}
 				merged += info.Size()
 			}
+			value := make([]byte, valueSize)
+			puts := 0
 
-			b.SetBytes(merged)
+			if drop {
+				b.SetBytes(merged)
+			}
 			b.ReportAllocs()
 			for b.Loop() {
+				if drop {
+					b.StopTimer()
+					// A key that was put again is in the newest file from
+					// then on, and so are the last keys from the start:
+					// putting one of those leaves nothing to drop.
+					if puts == records/2 {
+						b.Fatalf("%d keys were put again, which leaves too few with a record in the older files", puts)
+					}
+					if err := db.Put(benchKey(puts), value); err != nil {
+						b.Fatal(err)
+					}
+					puts++
+					b.StartTimer()
+				}
 				if err := db.Merge(); err != nil {
 					b.Fatal(err)
 				}

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"minikv"
 )
 
 func TestIsTerminalRejectsFilesPipesAndNull(t *testing.T) {
@@ -120,6 +122,36 @@ func TestBannerSaysWhereTheStoreIs(t *testing.T) {
 
 	if got, want := interactive(""), memoryBanner+"> \n"; got != want {
 		t.Errorf("without -dir\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestKeysAreCountedOnlyForTheBanner(t *testing.T) {
+	calls := 0
+	count := countKeys
+	countKeys = func(db *minikv.DB) int {
+		calls++
+		return count(db)
+	}
+	t.Cleanup(func() { countKeys = count })
+
+	dir := t.TempDir()
+	wantRun(t, "put a 1\nput b 2\n", "OK\nOK\n", "-dir", dir)
+	wantRun(t, "get a\nkeys\n", "1\na\nb\n", "-dir", dir)
+	wantRun(t, "put a 1\nget a\n", "OK\n1\n")
+	if calls != 0 {
+		t.Errorf("three runs without a banner counted the keys %d times, want 0", calls)
+	}
+
+	var out, errOut strings.Builder
+	if status := run([]string{"-dir", dir}, strings.NewReader(""), &out, &errOut, true); status != 0 || errOut.Len() != 0 {
+		t.Fatalf("exit status %d, stderr %q", status, errOut.String())
+	}
+	want := "minikv: store in " + dir + ", 2 keys. Changes are saved as you make them.\n" + commandsLine + "> \n"
+	if got := out.String(); got != want {
+		t.Errorf("run with a banner\n got %q\nwant %q", got, want)
+	}
+	if calls != 1 {
+		t.Errorf("a run with a banner counted the keys %d times, want 1", calls)
 	}
 }
 

@@ -1,6 +1,6 @@
 # minikv features
 
-Everything planned, in the order it gets built. As of 2026-12-08 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. `Scan` goes through the keys from a start key up to an end key in byte order, with their values. `Merge` rewrites the data files that are full so that they hold only the current value of each key; it runs when the program calls it. A program that dies in the middle of it, or a power loss, leaves a directory that opens as the same store; both are tested step by step, the power loss by leaving out changes that were not synced yet. `Open` removes the temporary files that such a merge leaves behind. A store can be open only once at a time: `Open` locks the directory, and a second program or shell that opens it is refused. A record whose length is damaged is no longer cut off as a torn write while a good record follows it. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
+Everything planned, in the order it gets built. As of 2026-12-08 a store from `Open` appends a record to a data file for every `Put` and a tombstone for every `Delete`, starts the next numbered file when that one reaches a settable size, and reads all the files back when it is opened again. In memory it holds an index of every key with the location of its record, and no values: `Get` reads the value from the data file. A data file that is full gets a hint file, which lists its keys and where their records are, and `Open` builds the index from the hint files instead of reading those data files. Where a hint file is missing or no good, `Open` reads the data file and writes the hint file again. `Scan` goes through the keys from a start key up to an end key in byte order, with their values. `Merge` rewrites the data files that are full so that they hold only the current value of each key; it runs when the program calls it, and does nothing when those files hold no other record. A program that dies in the middle of it, or a power loss, leaves a directory that opens as the same store; both are tested step by step, the power loss by leaving out changes that were not synced yet. `Open` removes the temporary files that such a merge leaves behind. A store can be open only once at a time: `Open` locks the directory, and a second program or shell that opens it is refused. A record whose length is damaged is no longer cut off as a torn write while a good record follows it. The shell uses such a store when started with `-dir`. The reasons behind each item are in [DESIGN.md](DESIGN.md).
 
 Stages 1 to 3 are v1. Stages 4 to 6 come after it.
 
@@ -108,6 +108,10 @@ Tests:
 - [x] Prompt shown only when stdin is a terminal
 - [x] Banner on a terminal that lists the commands
 - [x] Piped input works: `echo "put a 1" | minikv`
+- [x] A start without a banner does not count the keys (the count is only for the banner, and it sorts and copies every key)
+- [ ] A count of the keys for the banner that does not sort and copy them: a start on a terminal still pays for it, about 70 ms with 200,000 keys (the library has no way to ask for the number of keys)
+- [ ] Design: the start of the shell on a large store, for a script that starts a shell for each command. After the change above it is about 100 ms with 200,000 keys in one data file, all of it `Open` (see building the index faster in Stage 5); there is no way to run one command without it
+- [ ] Design: the shell writes every reply with a write call of its own. 200,000 piped puts take about 0.75 s with the replies going into a pipe and about 0.5 s with them going to `/dev/null`, where the puts alone take 0.3 s in the library (measured on 2026-12-08)
 - [x] `-max-file-size <bytes>` sets the size at which the next data file is started
 - [ ] Ctrl-D and Ctrl-C close the store cleanly (Ctrl-D and the end of piped input do; Ctrl-C ends the process without `Close`, which loses no data but skips the final sync; a line entered in the same instant as Ctrl-C is thrown away by the terminal before the shell reads it, and gets no `OK`)
 - [x] Clear messages for an unknown command, missing arguments and a missing key
@@ -120,6 +124,7 @@ Tests:
 - [x] Runs of the whole program with `-dir`: data kept between runs, the banner, bad arguments, a store that cannot be opened
 - [x] Runs with `-max-file-size`: the store spreads over several files and later runs read them all
 - [x] A run on a directory that is open is refused and leaves the store that has it undisturbed
+- [x] The keys are counted once in a run that shows the banner and not at all in one that does not
 - [ ] Automated test of the banner and prompt on a real terminal (checked by hand so far)
 
 ## Stage 3: multiple files and durability (v1)
@@ -147,11 +152,11 @@ Tests:
 - [ ] `FuzzOpen` on a directory of several files (it fuzzes a single file; `FuzzOpenHint` fuzzes a hint file in a store of three)
 - [ ] The sync before rollover is checked by a test (needs the file interface for counting sync calls)
 - [ ] Sync calls counted for each sync mode
-- [ ] Benchmarks for put, get and startup time (startup is in: `BenchmarkOpen` reads the files from the operating system's cache, `BenchmarkOpenCold` from the disk; `BenchmarkGet` reads random keys with the files in the cache; put is not)
-- [ ] Benchmarks cap the data they write, since an unsynced write benchmark fills over 100 MB in a second (the startup benchmarks hold about 24 MiB of records at a time, about 30 MB with the hint files; `BenchmarkMerge` holds the old and the new files at once, about 60 MB at the most)
-- [ ] `Get` measured with the data files out of the operating system's cache (only measured from the cache)
+- [ ] Benchmarks for put, get and startup time (startup is in: `BenchmarkOpen` reads the files from the operating system's cache, `BenchmarkOpenCold` from the disk; `BenchmarkGet` reads random keys with the files in the cache; put is not. `Put` was timed by hand on 2026-12-08, 570,000 to 730,000 a second with 200,000 keys, and so was the start of the shell, which no benchmark covers either: `BenchmarkOpen` opens a store with hint files, and the shell's store had all its keys in the newest data file)
+- [ ] Benchmarks cap the data they write, since an unsynced write benchmark fills over 100 MB in a second (the startup benchmarks hold about 24 MiB of records at a time, about 30 MB with the hint files; `BenchmarkMerge` holds the old and the new files at once, about 60 MB at the most, which is more than `scratch/` may hold: on 2026-12-08 the merge benchmarks were run with a third of the records for that reason)
+- [ ] `Get` measured with the data files out of the operating system's cache (no benchmark. By hand on 2026-12-08, on 200,000 keys in 9 MB: the first 100 gets take 30 to 40 ms and the first 10,000 about 0.4 s, and by then the files are back in the cache. Not on a store that is larger than memory, where every get would stay that slow)
 - [ ] Startup and rollover measured with data files of the default 64 MiB (the benchmark store has 4 MiB files, because `scratch/` may hold 40 MB; the same goes for `Merge`)
-- [ ] A way to run the tests that keeps their files inside the repository by itself. `go test` puts the directories of `t.TempDir()` and its own build files under `/tmp` unless `TMPDIR` and `GOTMPDIR` point into `scratch/`, as the benchmark instructions in `CHANGELOG.md` set them; a test run that is killed leaves them there. It was forgotten again in the first test runs of the bug round of 2026-12-08
+- [ ] A way to run the tests that keeps their files inside the repository by itself. `go test` puts the directories of `t.TempDir()` and its own build files under `/tmp` unless `TMPDIR` and `GOTMPDIR` point into `scratch/`, as the benchmark instructions in `CHANGELOG.md` set them; a test run that is killed leaves them there. It was forgotten again in the first test runs of the bug round of 2026-12-08. The Go tools also write their build cache and their own settings into the home folder unless `GOCACHE` and `XDG_CONFIG_HOME` point into the repository, which the speed round of 2026-12-08 did by hand, under `bin/`, since the cache is 39 MB for the shell alone; and with `GOTMPDIR` set, `t.TempDir()` follows it and not `TMPDIR`
 - [ ] A repeatable way to take benchmark numbers on this machine, which is shared: runs made while it is busy take two to four times as long. So far by hand, keeping only runs that start with 80% to 90% of the CPU idle
 
 ## Stage 4: compaction (after v1)
@@ -163,6 +168,7 @@ Reclaims the space used by overwritten and deleted records.
 - [x] A power loss in the middle leaves a whole store too: the directory is synced before the first step and after every step that a later one relies on, and the newest data file is synced before anything is dropped
 - [ ] A sync of the directory that fails in the middle of a merge is tested (it returns the error; needs the file interface)
 - [ ] Design: manual only, or also triggered automatically (manual only so far; reported in the bug round of 2026-12-08: a store that the shell fills never shrinks, 3,000 puts of one key with `-max-file-size 1000` and a delete leave 227 files and about 920 KB for no key)
+- [ ] Design: a store that fits in one data file is never merged, because the newest file is left alone. With the default limit of 64 MiB, a store of 15 MB in which 240,000 of 340,000 records were out of date stayed 15 MB after `Merge` (seen on 2026-12-08)
 - [x] `Merge()` rewrites all immutable files into live records only (planned as `Compact()`)
 - [x] Tombstones and overwritten records are dropped
 - [x] Old files are removed only after the merged files are synced (the order is in the code; no test counts the syncs, which needs the file interface)
@@ -170,10 +176,12 @@ Reclaims the space used by overwritten and deleted records.
 - [x] A `Merge` that fails changes nothing if it fails while reading or writing, and loses nothing if it fails while the files are replaced
 - [ ] Reads and writes keep working during compaction (the store is not safe for concurrent use, and `Merge` runs from start to end)
 - [x] `Open` cleans up after a compaction that was interrupted: it removes the `.data.tmp` and `.hint.tmp` files that are left, once the store is open
-- [ ] Design: skip a merge that would drop nothing, or little. Every `Merge` copies every current record of the older files
+- [x] A merge that would drop nothing is skipped: when every record in the older files is current, which `Merge` sees from the index and the sizes of the files without reading them, it does nothing
+- [ ] Design: skip a merge that would drop little. One record that is out of date still makes `Merge` copy every current record of the older files
+- [ ] Design: whether a merge with nothing to drop should still re-pack files that were written with another `MaxFileSize`, and close the gap in the file numbers (it leaves both as they are)
 - [ ] Design: what to do about a current record that is damaged. `Merge` fails on it every time, until the key is put again or deleted
 - [ ] Design: the memory a merge takes. It holds a list of every key in the older files with its location, 40 bytes for each key, until it is done
-- [ ] Design: read the records that are kept faster than one `ReadAt` each. With 128-byte values a merge of 24 MiB takes about 0.3 s, three times what it takes with 4,096-byte values; not profiled
+- [ ] Design: read the records that are kept faster than one `ReadAt` each. With 128-byte values a merge of 24 MiB takes about 0.3 s, three times what it takes with 4,096-byte values. Profiled on 2026-12-08 with 16-byte values: about 43% of a merge is those reads, and about 30% is listing the kept records and sorting them by file and offset
 - [ ] Design: fewer syncs of the directory in a merge, if they matter: 2, plus up to 2 for each merged file and 1 for each old file that is left over. Each one is there because a later step relies on an earlier one
 - [ ] The directory is synced after `Open` removes left-over temporary files (not synced: after a power loss they can be back, and the next `Open` removes them again)
 - [ ] `Merge` on a system where a directory cannot be opened and synced, such as Windows: it would fail at its first sync. Only Linux was run, and macOS vetted
@@ -188,6 +196,8 @@ Tests:
 - [x] Disk usage shrinks after overwrites and deletes are compacted
 - [x] Merged files against records written by hand; the limit larger and smaller than when the files were written; empty, binary and 200 KB records
 - [x] A damaged or missing record that is kept makes `Merge` fail and leaves the directory alone; a damaged record that is dropped does not
+- [x] A merge with nothing to drop changes nothing in the directory and makes no step and no sync: in a store that was only put into, after a merge, with new keys added since, opened again, and with another limit (`TestMergeWithNothingToDrop`)
+- [x] One record to drop is enough for a merge: a key put again or deleted, with the later record in the newest file or in an older one, a tombstone of a key that was never there, and an older file with nothing current in it, each also after opening again (`TestMergeWithOneRecordToDrop`)
 - [x] A `Merge` stopped while it replaces the files (a directory in the place of a hint file it has to remove) leaves a store that reads, writes, reopens and merges
 - [x] The directory copied after every step of a merge and opened, as a program that died there would leave it, and with the changes since the last sync of the directory left out in every combination, as a power loss could leave it (`TestMergeLeavesAWholeStoreAtEveryStep`: 264 directories from eight merges; each must hold every key, merge again, take a write and reopen; where more than four changes are not synced yet, a sample of the combinations)
 - [ ] The `fsync` calls of a merge seen by a test (the test above goes by what `Merge` reports between its steps; needs the file interface)
@@ -195,7 +205,7 @@ Tests:
 - [ ] The time the merge tests take: the package's tests went from about 8 s to about 25 s, 34 s with the race detector, of which the two tests that stop a merge at every step take about 12 s, most of it in syncs
 - [x] A merge that dies while it still writes the merged files: the temporary file it was writing cut at every length, with the ones before it whole; `Open` must leave the directory as it was before the merge (`TestOpenAfterAMergeThatDiedWhileWriting`, 80 directories)
 - [x] `Open` removes left-over temporary files of any number and leaves directories and near-miss names alone; an `Open` that fails removes nothing (`TestOpenRemovesLeftoverTemporaryFiles`)
-- [x] Benchmark of `Merge` (`BenchmarkMerge`, with the older files in the operating system's cache and nothing to drop; not with dead records, and not from the disk)
+- [x] Benchmark of `Merge` (`BenchmarkMerge`, with the older files in the operating system's cache and one record to drop in each merge, since a merge with nothing to drop is skipped; `BenchmarkMergeNothingToDrop` for the skipped one; not with many dead records, and not from the disk; since the change both were only run with a third of the records, to stay under 40 MB)
 
 ## Stage 5: hint files (after v1)
 
@@ -215,7 +225,7 @@ Faster startup. No change to the data file format.
 - [x] `Open` writes a hint for an older data file that it had to scan, during the scan, and puts it in place once the store is open
 - [x] An `Open` that fails leaves no new hint file and no part of one
 - [x] `Open` removes a `.hint.tmp` file left by a crash, and a `.data.tmp` file left by a merge
-- [ ] Design: build the index faster. With hint files and small values nearly all of `Open` is filling the map, and almost half of `Open` is the map growing; the entry counts in the hint files could size it at the start, but they include overwritten and deleted records
+- [ ] Design: build the index faster. With hint files and small values nearly all of `Open` is filling the map, and almost half of `Open` is the map growing; the entry counts in the hint files could size it at the start, but they include overwritten and deleted records. Measured again on 2026-12-08 on 200,000 keys in one data file with no hint file: about 70 ms of the 100 ms of `Open` is filling the map, more than half of that the map growing, and the garbage collector runs six times in a start. Filling a map of that size by itself took about 88 ms when it grew and about 37 ms when it was made with room for the keys; not tried in minikv. The same growing is probably why one `Put` of a new key in a thousand takes over 120 µs where the median is about 1 µs; not confirmed
 - [ ] Design: whether a hint file should say more about its data file than its size. A hint file that is whole but belongs to another data file of the same size is trusted: it can hide keys or list keys that are not there, though `Get` then fails rather than return another key's value
 - [ ] Design: read a large hint file in pieces. It is read whole into memory, which for a 64 MiB data file of small records is tens of megabytes for a moment
 - [ ] Design: whether `Open` needs to sync the hint files it writes, since a hint that did not reach the disk is caught by its checksum and written again
